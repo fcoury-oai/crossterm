@@ -273,6 +273,11 @@ impl EventSource for UnixInternalEventSource {
     }
 
     #[cfg(feature = "event-stream")]
+    fn expect_color_replies(&mut self) {
+        self.parser.color_queries.begin();
+    }
+
+    #[cfg(feature = "event-stream")]
     fn can_query(&self) -> bool {
         self.parser.buffer.is_empty()
             && self.parser.discarded_sequence.is_none()
@@ -307,6 +312,8 @@ struct Parser {
     internal_events: VecDeque<InternalEvent>,
     pending_escape_deadline: Option<Instant>,
     replayed_color_prefix: bool,
+    #[cfg(feature = "event-stream")]
+    color_queries: pending_escape::ColorQueries,
     startup_colors: pending_escape::StartupColors,
     discarded_sequence: Option<DiscardedSequence>,
 }
@@ -333,6 +340,8 @@ impl Default for Parser {
             internal_events: VecDeque::with_capacity(128),
             pending_escape_deadline: None,
             replayed_color_prefix: false,
+            #[cfg(feature = "event-stream")]
+            color_queries: pending_escape::ColorQueries::default(),
             startup_colors: pending_escape::StartupColors::default(),
             discarded_sequence: None,
         }
@@ -489,6 +498,10 @@ impl Parser {
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
+                    #[cfg(feature = "event-stream")]
+                    if matches!(ie, InternalEvent::ColorSchemeReporting(_)) {
+                        self.color_queries.finish();
+                    }
                     if let InternalEvent::OscColor { slot, .. } = &ie {
                         self.startup_colors.finish(*slot);
                     }
