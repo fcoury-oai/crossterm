@@ -442,6 +442,37 @@ mod tests {
 
     #[cfg(feature = "event-stream")]
     #[test]
+    fn transition_discard_waits_for_escape_but_strict_discard_quarantines_it() {
+        use crate::event::{InputDiscardStatus, filter::EventFilter, read::InternalEventReader};
+
+        let (source, _writer) = super::super::tests::source_with_input();
+        let mut reader = InternalEventReader::with_test_source(source);
+        assert!(reader.prepare_color_query());
+        reader.buffer_input(b"\x1b").unwrap();
+        assert_eq!(
+            reader.discard_buffered_input_after_poll().unwrap(),
+            InputDiscardStatus::ControlSequenceInProgress
+        );
+        reader.buffer_input(b"y").unwrap();
+        assert_eq!(
+            reader.try_read(&EventFilter),
+            Some(key('y', KeyModifiers::ALT))
+        );
+
+        reader.buffer_input(b"\x1b").unwrap();
+        assert_eq!(
+            reader.discard_buffered_input().unwrap(),
+            InputDiscardStatus::BracketedPasteInProgress
+        );
+        reader.buffer_input(b"yx").unwrap();
+        assert_eq!(
+            reader.try_read(&EventFilter),
+            Some(key('x', KeyModifiers::NONE))
+        );
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
     fn handoff_releases_a_key_buffered_after_the_marker_when_a_status_was_lost() {
         let (mut reader, mut writer) = super::super::tests::source_with_input();
         reader.expect_color_replies();

@@ -285,6 +285,17 @@ mod tests {
     use super::super::filter::CursorPositionFilter;
     use super::{super::Event, EventSource, Filter, InternalEvent, InternalEventReader};
 
+    #[cfg(all(unix, feature = "event-stream"))]
+    impl InternalEventReader {
+        pub(crate) fn with_test_source(source: impl EventSource + 'static) -> Self {
+            Self {
+                events: VecDeque::new(),
+                source: Some(Box::new(source)),
+                skipped_events: Vec::new(),
+            }
+        }
+    }
+
     #[derive(Debug, Clone)]
     pub(crate) struct InternalEventFilter;
 
