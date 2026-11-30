@@ -383,6 +383,9 @@ impl Parser {
                     )));
                 self.buffer.clear();
             }
+            if crate::event::sys::unix::parse::interrupted_cell_size_report(&self.buffer, *byte) {
+                self.buffer.clear();
+            }
             self.buffer.push(*byte);
 
             match parse_event(&self.buffer, more) {
@@ -427,6 +430,10 @@ impl Iterator for Parser {
 #[cfg(test)]
 #[path = "../secondary_device_attributes_tests.rs"]
 mod secondary_device_attributes_tests;
+
+#[cfg(test)]
+#[path = "../cell_size_tests.rs"]
+mod cell_size_tests;
 
 #[cfg(test)]
 mod tests {
