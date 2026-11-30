@@ -256,6 +256,17 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
                         b'~' => return parse_csi_special_key_code(buffer),
                         b'u' => return parse_csi_u_encoded_key_code(buffer),
                         b'R' => return parse_csi_cursor_position(buffer),
+                        b't' if buffer.starts_with(b"\x1b[6;") => {
+                            let fields = std::str::from_utf8(&buffer[4..buffer.len() - 1])
+                                .ok()
+                                .and_then(|fields| fields.split_once(';'))
+                                .and_then(|(height, width)| {
+                                    Some((width.parse::<u16>().ok()?, height.parse::<u16>().ok()?))
+                                });
+                            return Ok(fields.map(|(width, height)| {
+                                InternalEvent::Event(Event::CellSize(width, height))
+                            }));
+                        }
                         _ => return parse_csi_modifier_key_code(buffer),
                     }
                 }
@@ -265,6 +276,23 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
     };
 
     Ok(input_event.map(InternalEvent::Event))
+}
+
+/// A truncated cell report must not absorb the start of another input sequence or a key.
+/// Keep the ambiguous modified PageDown prefix (CSI 6; modifier ~) on its normal path.
+pub(crate) fn interrupted_cell_size_report(buffer: &[u8], next: u8) -> bool {
+    if buffer != b"\x1b[6" && !buffer.starts_with(b"\x1b[6;") {
+        return false;
+    }
+    if buffer.len() >= 64 {
+        return true;
+    }
+    let cell_fields = buffer.get(4..).is_some_and(|fields| fields.contains(&b';'));
+    !next.is_ascii_digit()
+        && next != b';'
+        && next != b't'
+        // A cursor report (row 6), modified PageDown, and CSI-u still use their normal parser.
+        && (cell_fields || !b":~uR".contains(&next))
 }
 
 pub(crate) fn next_parsed<T>(iter: &mut dyn Iterator<Item = &str>) -> io::Result<T>
@@ -679,6 +707,19 @@ pub(crate) fn parse_csi_special_key_code(buffer: &[u8]) -> io::Result<Option<Int
 
     // This CSI sequence can be a list of semicolon-separated numbers.
     let first = next_parsed::<u8>(&mut split)?;
+
+    // xterm's modifyOtherKeys reports a key as `CSI 27 ; modifiers ; codepoint ~`. It carries the
+    // same key as the `CSI codepoint ; modifiers u` form, so it is parsed as that form.
+    if first == 27 {
+        let modifier_mask = next_parsed::<u8>(&mut split)?;
+        let codepoint = next_parsed::<u32>(&mut split)?;
+        if split.next().is_some() {
+            return Err(could_not_parse_event_error());
+        }
+        return parse_csi_u_encoded_key_code(
+            format!("\x1B[{codepoint};{modifier_mask}u").as_bytes(),
+        );
+    }
 
     let (modifiers, kind, state) =
         if let Ok((modifier_mask, kind_code)) = modifier_and_kind_parsed(&mut split) {
@@ -1703,6 +1744,105 @@ mod tests {
                 KeyEventKind::Release,
             )))),
         );
+    }
+
+    #[test]
+    fn test_parse_csi_modify_other_keys() {
+        // xterm modifyOtherKeys: CSI 27 ; modifiers ; codepoint ~
+        assert_eq!(
+            parse_event(b"\x1B[27;2;13~", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT,
+            )))),
+        );
+        assert_eq!(
+            parse_event(b"\x1B[27;3;13~", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::ALT,
+            )))),
+        );
+        assert_eq!(
+            parse_event(b"\x1B[27;5;13~", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL,
+            )))),
+        );
+        assert_eq!(
+            parse_event(b"\x1B[27;5;127~", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::CONTROL,
+            )))),
+        );
+        assert_eq!(
+            parse_event(b"\x1B[27;2;9~", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::BackTab,
+                KeyModifiers::SHIFT,
+            )))),
+        );
+        assert_eq!(
+            parse_event(b"\x1B[27;6;65~", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('A'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )))),
+        );
+    }
+
+    #[test]
+    fn test_modify_other_keys_enter_matches_csi_u_and_preserves_plain_enter() {
+        for (modify_other_keys, csi_u) in [
+            (b"\x1B[27;2;13~".as_slice(), b"\x1B[13;2u".as_slice()),
+            (b"\x1B[27;3;233~".as_slice(), b"\x1B[233;3u".as_slice()),
+        ] {
+            assert_eq!(
+                parse_event(modify_other_keys, false).unwrap(),
+                parse_event(csi_u, false).unwrap(),
+            );
+        }
+        assert_eq!(
+            parse_event(b"\r", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))),
+        );
+    }
+
+    #[test]
+    fn test_modify_other_keys_waits_for_complete_sequence() {
+        let sequence = b"\x1B[27;2;13~";
+        for end in 1..sequence.len() {
+            assert_eq!(parse_event(&sequence[..end], true).unwrap(), None);
+        }
+        assert_eq!(
+            parse_event(sequence, false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT,
+            )))),
+        );
+    }
+
+    #[test]
+    fn test_modify_other_keys_rejects_malformed_sequences() {
+        for sequence in [
+            b"\x1B[27~".as_slice(),
+            b"\x1B[27;2~",
+            b"\x1B[27;;13~",
+            b"\x1B[27;2;~",
+            b"\x1B[27;256;13~",
+            b"\x1B[27;2;55296~",
+            b"\x1B[27;2;1114112~",
+            b"\x1B[27;2;13;1~",
+            b"\x1B[27;2;13;~",
+        ] {
+            assert!(parse_event(sequence, false).is_err(), "{sequence:?}");
+        }
     }
 
     #[test]
