@@ -12,7 +12,6 @@ use crate::event::{
     filter::Filter, internal::InternalEvent, source::EventSource, timeout::PollTimeout,
 };
 
-#[cfg(unix)]
 pub(super) fn is_cell_size_report(event: &InternalEvent) -> bool {
     matches!(event, InternalEvent::Event(super::Event::CellSize(_, _)))
 }
