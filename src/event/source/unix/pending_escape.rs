@@ -1,7 +1,8 @@
 //! A legacy Alt+] key and an OSC reply both begin with ESC ]. Use the Escape
 //! ambiguity window until a numeric selector and semicolon identify a reply.
 //! Replayed partial OSC 10/11 selectors get the reply budget across the
-//! startup-reader handoff. Bare Escape keeps its keyboard deadline.
+//! startup-reader handoff. Bare Escape keeps its keyboard deadline outside
+//! an explicit startup reply budget.
 //! Completed replies (including unsupported ones) still take the normal path.
 
 use std::time::{Duration, Instant};
@@ -443,14 +444,16 @@ mod startup_color_tests {
 
     #[test]
     fn startup_slots_retire_independently_even_for_unsupported_payloads() {
-        let mut parser = Parser::default();
-        parser.startup_colors = StartupColors::new(
-            PendingColorReplies {
-                foreground: true,
-                background: true,
-            },
-            Duration::from_secs(1),
-        );
+        let mut parser = Parser {
+            startup_colors: StartupColors::new(
+                PendingColorReplies {
+                    foreground: true,
+                    background: true,
+                },
+                Duration::from_secs(1),
+            ),
+            ..Parser::default()
+        };
         parser.buffer_external_input(b"\x1b]10;unsupported\x07");
         assert!(!parser.startup_colors.pending.foreground);
         assert!(parser.startup_colors.pending.background);
