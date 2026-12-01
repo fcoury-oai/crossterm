@@ -1,9 +1,9 @@
-name: Terminal prerequisite validation
+name: Framed input prerequisite validation
 
 on:
   push:
     branches:
-      - codex/terminal-validation-25
+      - codex/terminal-validation-26
   pull_request:
     branches:
       - master
@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -80,7 +80,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install beta Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -106,7 +106,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -131,7 +131,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -142,30 +142,6 @@ jobs:
       - name: Run tests
         run: cargo test --locked --all-targets --all-features -- --test-threads 1
 
-      - name: Test public handoff with the Mio reader
-        if: runner.os != 'Windows'
-        run: cargo test --locked --test color_handoff --features event-stream,libc -- --test-threads 1
-
-      - name: Prove the handoff regression without the fix
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PYCODE'
-          from pathlib import Path
-          p=Path('src/event/stream.rs')
-          block='                if !reader.prepare_color_handoff(&deadline)? {\n                    return Ok(false);\n                }\n'
-          s=p.read_text(); assert block in s; p.write_text(s.replace(block,'',1))
-          PYCODE
-          set +e
-          cargo test --locked --test color_handoff --features event-stream,libc -- --test-threads 1 > /tmp/handoff-negative.txt 2>&1
-          result=$?
-          set -e
-          cat /tmp/handoff-negative.txt
-          git checkout -- src/event/stream.rs
-          test "$result" -ne 0
-          grep -q 'acknowledgement_and_paste_wait_for_completion ... FAILED' /tmp/handoff-negative.txt
-
   doctest:
     name: doctest
     runs-on: ubuntu-24.04
@@ -175,7 +151,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -197,7 +173,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install Rust 1.85
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -224,7 +200,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -271,7 +247,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -301,7 +277,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -325,7 +301,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -348,7 +324,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Check dependency policy
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
@@ -371,7 +347,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 812261bad8e9bab7afa7cb4f39a174726488cc61
+          ref: 82a1595e143bac849d0155c29ef2a3de7b31392b
 
       - name: Check workflow syntax
         uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
