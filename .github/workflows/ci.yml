@@ -137,6 +137,10 @@ jobs:
       - name: Run tests
         run: cargo test --locked --all-targets --all-features -- --test-threads 1
 
+      - name: Test public handoff with the Mio reader
+        if: runner.os != 'Windows'
+        run: cargo test --locked --test color_handoff --features event-stream,libc -- --test-threads 1
+
   doctest:
     name: doctest
     runs-on: ubuntu-24.04

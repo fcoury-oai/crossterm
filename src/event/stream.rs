@@ -322,6 +322,11 @@ impl ColorReportHandoff {
         // A cancelled stream can leave an interrupt in the source.
         while !deadline.elapsed() {
             if reader.poll(deadline.leftover(), &marker)? {
+                // The acknowledgement and a paste prefix may arrive in the
+                // same read. Retain ownership until that input frame ends.
+                if !reader.prepare_color_handoff(&deadline)? {
+                    return Ok(false);
+                }
                 reader.discard_matching(InternalEvent::is_handoff_report);
                 self.next_mode = None;
                 return Ok(true);
