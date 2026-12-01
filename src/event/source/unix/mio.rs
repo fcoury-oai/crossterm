@@ -101,8 +101,14 @@ impl EventSource for UnixInternalEventSource {
                     }
                 }
                 if self.events.is_empty() {
-                    // No readiness events = timeout
-                    return Ok(self.parser.finish_pending_escape());
+                    // The keyboard deadline can expire while the reader is
+                    // still waiting for a startup color reply.
+                    let event = self.parser.finish_pending_escape();
+                    if event.is_none() && self.parser.has_pending_escape_key() && !timeout.elapsed()
+                    {
+                        continue;
+                    }
+                    return Ok(event);
                 }
                 self.pending_events
                     .extend(self.events.iter().map(mio::event::Event::token));
@@ -180,8 +186,36 @@ impl EventSource for UnixInternalEventSource {
         }
     }
 
+    fn expect_startup_color_replies(
+        &mut self,
+        pending: crate::event::PendingColorReplies,
+        timeout: Duration,
+    ) {
+        self.parser.startup_colors = pending_escape::StartupColors::new(pending, timeout);
+    }
+
+    fn buffer_input_with_pending_color_replies(
+        &mut self,
+        input: &[u8],
+        pending: crate::event::PendingColorReplies,
+        timeout: Duration,
+        events: &mut VecDeque<InternalEvent>,
+    ) {
+        self.expect_startup_color_replies(pending, timeout);
+        self.parser.buffer_startup_input(input);
+        events.extend(
+            self.parser
+                .by_ref()
+                .filter(|event| matches!(event, InternalEvent::Event(_))),
+        );
+    }
+
+    fn has_pending_escape(&self) -> bool {
+        self.parser.has_pending_escape_key()
+    }
+
     fn buffer_input(&mut self, input: &[u8], events: &mut VecDeque<InternalEvent>) {
-        self.parser.buffer_external_input(input);
+        self.parser.buffer_replayed_input(input);
         events.extend(
             self.parser
                 .by_ref()
@@ -227,6 +261,8 @@ struct Parser {
     buffer: Vec<u8>,
     internal_events: VecDeque<InternalEvent>,
     pending_escape_deadline: Option<Instant>,
+    replayed_color_prefix: bool,
+    startup_colors: pending_escape::StartupColors,
     discarded_sequence: Option<DiscardedSequence>,
 }
 
@@ -251,6 +287,8 @@ impl Default for Parser {
             // is processed -> events pushed.
             internal_events: VecDeque::with_capacity(128),
             pending_escape_deadline: None,
+            replayed_color_prefix: false,
+            startup_colors: pending_escape::StartupColors::default(),
             discarded_sequence: None,
         }
     }
@@ -286,7 +324,7 @@ impl Parser {
             self.buffer.clear();
         }
         self.internal_events.clear();
-        self.pending_escape_deadline = None;
+        self.clear_pending_escape();
         match self.discarded_sequence {
             Some(DiscardedSequence::PasteStart(_) | DiscardedSequence::PasteBody(_)) => {
                 InputDiscardStatus::BracketedPasteInProgress
@@ -406,6 +444,9 @@ impl Parser {
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
+                    if let InternalEvent::OscColor { slot, .. } = &ie {
+                        self.startup_colors.finish(*slot);
+                    }
                     self.internal_events.push_back(ie);
                     self.buffer.clear();
                 }

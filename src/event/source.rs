@@ -31,6 +31,31 @@ pub(crate) trait EventSource: Sync + Send {
     #[cfg(unix)]
     fn buffer_input(&mut self, input: &[u8], events: &mut VecDeque<InternalEvent>);
 
+    #[cfg(unix)]
+    fn expect_startup_color_replies(
+        &mut self,
+        _pending: super::PendingColorReplies,
+        _timeout: Duration,
+    ) {
+    }
+
+    #[cfg(unix)]
+    fn buffer_input_with_pending_color_replies(
+        &mut self,
+        input: &[u8],
+        pending: super::PendingColorReplies,
+        timeout: Duration,
+        events: &mut VecDeque<InternalEvent>,
+    ) {
+        self.expect_startup_color_replies(pending, timeout);
+        self.buffer_input(input, events);
+    }
+
+    #[cfg(unix)]
+    fn has_pending_escape(&self) -> bool {
+        false
+    }
+
     /// Discards buffered input while preserving incomplete control-sequence boundaries.
     #[cfg(unix)]
     fn discard_buffered_input(&mut self) -> InputDiscardStatus;

@@ -256,6 +256,43 @@ pub fn buffer_input(input: &[u8]) -> std::io::Result<()> {
     internal::lock_event_reader().buffer_input(input)
 }
 
+/// Default-color replies still outstanding when an external terminal probe stops reading.
+#[cfg(unix)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PendingColorReplies {
+    /// An OSC 10 reply has not completed.
+    pub foreground: bool,
+    /// An OSC 11 reply has not completed.
+    pub background: bool,
+}
+
+/// Replay probe input and retain ownership of outstanding default-color replies.
+///
+/// Pause all event streams first, as for [`buffer_input`]. `timeout` is the remaining
+/// reply budget, capped at two seconds. Incoming keys do not renew it. Matching
+/// replies retire their slots immediately.
+///
+/// While a reply is outstanding, an ambiguous Escape or Alt+] may wait until the
+/// budget expires. Once the reader observes the normal keyboard timeout, it delivers
+/// the key as soon as the next bytes rule out an OSC reply. A numeric selector
+/// followed by a semicolon identifies a reply.
+///
+/// This also arms the reader when `input` is empty, for replies that have not started yet.
+#[cfg(unix)]
+pub fn buffer_input_with_pending_color_replies(
+    input: &[u8],
+    pending: PendingColorReplies,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let start = std::time::Instant::now();
+    let mut reader = internal::lock_event_reader();
+    reader.buffer_input_with_pending_color_replies(
+        input,
+        pending,
+        timeout.saturating_sub(start.elapsed()),
+    )
+}
+
 /// Whether discarding buffered input encountered an incomplete control sequence.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +318,18 @@ pub enum InputDiscardStatus {
 #[cfg(unix)]
 pub fn discard_buffered_input() -> std::io::Result<InputDiscardStatus> {
     internal::lock_event_reader().discard_buffered_input()
+}
+
+/// Discard input after polling and draining decoded events at a screen transition.
+///
+/// While an ambiguous Escape can still resolve as a key, return
+/// [`InputDiscardStatus::ControlSequenceInProgress`] without discarding input.
+/// Continue draining events with [`poll`] and [`read`] before retrying. Otherwise
+/// this has the same semantics as [`discard_buffered_input`]. Use that function
+/// directly when incomplete input must be quarantined immediately.
+#[cfg(unix)]
+pub fn discard_buffered_input_after_poll() -> std::io::Result<InputDiscardStatus> {
+    internal::lock_event_reader().discard_buffered_input_after_poll()
 }
 
 /// Attempts to read a single [`Event`] without blocking the thread.
