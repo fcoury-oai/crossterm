@@ -9,7 +9,10 @@ use crate::event::source::windows::WindowsEventSource;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
-    filter::Filter, internal::InternalEvent, source::EventSource, timeout::PollTimeout,
+    filter::Filter,
+    internal::InternalEvent,
+    source::{EventSource, ReadGoal},
+    timeout::PollTimeout,
 };
 
 pub(super) fn is_cell_size_report(event: &InternalEvent) -> bool {
@@ -111,6 +114,18 @@ impl InternalEventReader {
                 .is_some_and(|source| source.can_query())
     }
 
+    #[cfg(all(feature = "event-stream", unix))]
+    pub(crate) fn prepare_color_query(&mut self) -> bool {
+        if !self.can_query() {
+            return false;
+        }
+        self.source
+            .as_mut()
+            .expect("ready reader")
+            .expect_color_replies();
+        true
+    }
+
     // Consume input that predates the handoff marker through the same parser.
     // In particular, never write a reply into a partially received paste.
     #[cfg(all(feature = "event-stream", unix))]
@@ -123,8 +138,9 @@ impl InternalEventReader {
             if timeout.elapsed() {
                 return Ok(false);
             }
-            match source.try_read(timeout.leftover()) {
+            match source.read_until(timeout.leftover(), ReadGoal::EventOrQueryBoundary) {
                 Ok(Some(event)) => self.events.push_back(event),
+                Ok(None) if source.can_query() => break,
                 Ok(None) => return Ok(false),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
@@ -133,6 +149,14 @@ impl InternalEventReader {
         // A stale DA1 may be queued behind the last key in the parser.
         self.discard_matching(InternalEvent::is_handoff_report);
         Ok(!timeout.elapsed())
+    }
+
+    #[cfg(all(feature = "event-stream", unix))]
+    pub(crate) fn finish_color_handoff(&mut self) {
+        self.discard_matching(InternalEvent::is_handoff_report);
+        if let Some(source) = &mut self.source {
+            source.finish_color_handoff();
+        }
     }
 
     /// Returns a `Waker` allowing to wake/force the `poll` method to return `Ok(false)`.
@@ -145,6 +169,16 @@ impl InternalEventReader {
     where
         F: Filter,
     {
+        self.poll_until(timeout, filter, ReadGoal::Event)
+    }
+
+    /// True when the caller can make progress toward its read goal.
+    pub(crate) fn poll_until(
+        &mut self,
+        timeout: Option<Duration>,
+        filter: &impl Filter,
+        goal: ReadGoal,
+    ) -> io::Result<bool> {
         for event in &self.events {
             if filter.eval(event) {
                 return Ok(true);
@@ -159,7 +193,11 @@ impl InternalEventReader {
         let poll_timeout = PollTimeout::new(timeout);
 
         loop {
-            let maybe_event = match event_source.try_read(poll_timeout.leftover()) {
+            let maybe_event = match event_source.read_until(poll_timeout.leftover(), goal) {
+                Ok(None) if goal.boundary_reached(event_source.as_ref()) => {
+                    self.events.extend(self.skipped_events.drain(..));
+                    return Ok(true);
+                }
                 Ok(None) => None,
                 Ok(Some(event)) => {
                     if filter.eval(&event) {
@@ -254,6 +292,17 @@ mod tests {
     #[cfg(unix)]
     use super::super::filter::CursorPositionFilter;
     use super::{super::Event, EventSource, Filter, InternalEvent, InternalEventReader};
+
+    #[cfg(all(unix, feature = "event-stream"))]
+    impl InternalEventReader {
+        pub(crate) fn with_test_source(source: impl EventSource + 'static) -> Self {
+            Self {
+                events: VecDeque::new(),
+                source: Some(Box::new(source)),
+                skipped_events: Vec::new(),
+            }
+        }
+    }
 
     #[derive(Debug, Clone)]
     pub(crate) struct InternalEventFilter;
@@ -462,7 +511,7 @@ mod tests {
         ])));
         assert!(reader.poll(timeout.leftover(), &retry).unwrap());
         assert_eq!(reader.try_read(&retry), Some(retry));
-        reader.discard_matching(InternalEvent::is_handoff_report);
+        reader.finish_color_handoff();
         assert_eq!(reader.events, VecDeque::from([key]));
     }
 
@@ -750,6 +799,12 @@ mod tests {
             self.events.clear();
             super::InputDiscardStatus::Complete
         }
+
+        #[cfg(all(feature = "event-stream", unix))]
+        fn expect_color_replies(&mut self) {}
+
+        #[cfg(all(feature = "event-stream", unix))]
+        fn finish_color_handoff(&mut self) {}
 
         #[cfg(all(feature = "event-stream", unix))]
         fn can_query(&self) -> bool {
