@@ -4,7 +4,6 @@ use super::internal::InternalEvent;
 #[cfg(unix)]
 use std::collections::VecDeque;
 
-#[cfg(unix)]
 use super::InputDiscardStatus;
 
 #[cfg(feature = "event-stream")]
@@ -57,6 +56,17 @@ pub(crate) trait EventSource: Sync + Send {
     #[cfg(unix)]
     fn buffer_input(&mut self, input: &[u8], events: &mut VecDeque<InternalEvent>);
 
+    #[cfg(windows)]
+    fn prepare_windows_framed_paste(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<Option<super::Win32InputMode>>;
+
+    #[cfg(windows)]
+    fn prepare_windows_input_handoff(&mut self, _timeout: Duration) -> io::Result<bool> {
+        Ok(false)
+    }
+
     #[cfg(unix)]
     fn expect_startup_color_replies(
         &mut self,
@@ -83,7 +93,6 @@ pub(crate) trait EventSource: Sync + Send {
     }
 
     /// Discards buffered input while preserving incomplete control-sequence boundaries.
-    #[cfg(unix)]
     fn discard_buffered_input(&mut self) -> InputDiscardStatus;
 
     /// Whether a query can be sent without inserting its response into a partial input frame.

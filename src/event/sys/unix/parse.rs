@@ -24,6 +24,17 @@ fn could_not_parse_event_error() -> io::Error {
     io::Error::other("Could not parse an event.")
 }
 
+fn raw_mode_enabled() -> bool {
+    #[cfg(unix)]
+    {
+        crate::terminal::sys::is_raw_mode_enabled()
+    }
+    #[cfg(windows)]
+    {
+        crate::terminal::is_raw_mode_enabled().unwrap_or(false)
+    }
+}
+
 fn parse_osc(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
     debug_assert!(buffer.starts_with(b"\x1B]"));
 
@@ -147,9 +158,9 @@ pub(crate) fn parse_event(
         // newlines as input is because the terminal converts \r into \n for us. When we
         // enter raw mode, we disable that, so \n no longer has any meaning - it's better to
         // use Ctrl+J. Waiting to handle it here means it gets picked up later
-        b'\n' if !crate::terminal::sys::is_raw_mode_enabled() => Ok(Some(InternalEvent::Event(
-            Event::Key(KeyCode::Enter.into()),
-        ))),
+        b'\n' if !raw_mode_enabled() => Ok(Some(InternalEvent::Event(Event::Key(
+            KeyCode::Enter.into(),
+        )))),
         b'\t' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Tab.into())))),
         b'\x7F' => Ok(Some(InternalEvent::Event(Event::Key(
             KeyCode::Backspace.into(),
@@ -292,6 +303,31 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
     };
 
     Ok(input_event.map(InternalEvent::Event))
+}
+
+/// Recognize bounded SGR coordinates, including xterm.js NaN fragments.
+pub(crate) fn matches_sgr_parameters(params: &[u8], complete: bool) -> bool {
+    fn decimal(field: &[u8], digits: usize) -> bool {
+        !field.is_empty() && field.len() <= digits && field.iter().all(u8::is_ascii_digit)
+    }
+
+    let mut fields = params.split(|&b| b == b';').peekable();
+    if !decimal(fields.next().unwrap(), 3) {
+        return false;
+    }
+    for _ in 0..2 {
+        let Some(coord) = fields.next() else {
+            return !complete;
+        };
+        if !complete && fields.peek().is_none() && b"NaN".starts_with(coord) {
+            return true;
+        }
+        if coord != b"NaN" && !decimal(coord, 5) {
+            return false;
+        }
+    }
+    // The mouse parser also accepts a trailing separator before M/m.
+    fields.next().is_none_or(<[u8]>::is_empty) && fields.next().is_none()
 }
 
 /// A truncated cell report must not absorb the start of another input sequence or a key.
@@ -653,7 +689,7 @@ pub(crate) fn parse_csi_u_encoded_key_code(buffer: &[u8]) -> io::Result<Option<I
                     // newlines as input is because the terminal converts \r into \n for us. When we
                     // enter raw mode, we disable that, so \n no longer has any meaning - it's better to
                     // use Ctrl+J. Waiting to handle it here means it gets picked up later
-                    '\n' if !crate::terminal::sys::is_raw_mode_enabled() => KeyCode::Enter,
+                    '\n' if !raw_mode_enabled() => KeyCode::Enter,
                     '\t' => {
                         if modifiers.contains(KeyModifiers::SHIFT) {
                             KeyCode::BackTab
