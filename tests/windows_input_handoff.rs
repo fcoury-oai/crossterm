@@ -198,9 +198,10 @@ fn escape_and_surrogate_boundaries_are_preserved() {
         read_event(),
         Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
     );
-    inject(&input, &[0xd83d]);
+    // Carry UTF-16 halves inside Win32 reports so the console host cannot normalize them.
+    inject_text(&input, "\x1b[0;0;55357;1;0;1_");
     assert!(!event::prepare_windows_input_handoff(Duration::from_millis(40)).unwrap());
-    inject(&input, &[0xde42]);
+    inject_text(&input, "\x1b[0;0;56898;1;0;1_");
     assert!(event::prepare_windows_input_handoff(Duration::from_millis(250)).unwrap());
     assert_eq!(
         read_event(),
