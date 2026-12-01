@@ -357,7 +357,7 @@ impl Parser {
             self.buffer.clear();
         }
         self.internal_events.clear();
-        self.pending_escape_deadline = None;
+        self.clear_pending_escape();
         match self.discarded_sequence {
             Some(DiscardedSequence::PasteStart(_) | DiscardedSequence::PasteBody(_)) => {
                 InputDiscardStatus::BracketedPasteInProgress

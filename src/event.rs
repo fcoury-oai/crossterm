@@ -269,10 +269,14 @@ pub struct PendingColorReplies {
 /// Replay probe input and retain ownership of outstanding default-color replies.
 ///
 /// Pause all event streams first, as for [`buffer_input`]. `timeout` is the remaining
-/// reply budget, capped at two seconds; incoming keys do not renew it. Matching completed
-/// replies retire their slots immediately. While a reply is outstanding, an ambiguous
-/// Escape or Alt+] prefix may wait until that budget expires. Outside this window both
-/// keep their normal keyboard deadlines.
+/// reply budget, capped at two seconds. Incoming keys do not renew it. Matching
+/// replies retire their slots immediately.
+///
+/// While a reply is outstanding, an ambiguous Escape or Alt+] may wait until the
+/// budget expires. Once the reader observes the normal keyboard timeout, it delivers
+/// the key as soon as the next bytes rule out an OSC reply. A numeric selector
+/// followed by a semicolon identifies a reply.
+///
 /// This also arms the reader when `input` is empty, for replies that have not started yet.
 #[cfg(unix)]
 pub fn buffer_input_with_pending_color_replies(

@@ -1,8 +1,8 @@
 //! A legacy Alt+] key and an OSC reply both begin with ESC ]. Use the Escape
 //! ambiguity window until a numeric selector and semicolon identify a reply.
 //! Replayed partial OSC 10/11 selectors get the reply budget across the
-//! startup-reader handoff. Bare Escape keeps its keyboard deadline outside
-//! an explicit startup reply budget.
+//! startup-reader handoff. After the keyboard deadline, only an OSC
+//! selector can still claim a key held for a startup reply.
 //! Completed replies (including unsupported ones) still take the normal path.
 
 use std::time::{Duration, Instant};
@@ -19,10 +19,18 @@ fn is_color_prefix(input: &[u8]) -> bool {
     !input.is_empty() && (b"\x1b]10;".starts_with(input) || b"\x1b]11;".starts_with(input))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum EscapeKey {
+    Escape,
+    AltBracket,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct StartupColors {
     pending: crate::event::PendingColorReplies,
     deadline: Option<Instant>,
+    // What the keyboard reader would have emitted before the extra wait.
+    held_key: Option<EscapeKey>,
 }
 
 impl StartupColors {
@@ -30,6 +38,7 @@ impl StartupColors {
         Self {
             pending,
             deadline: Some(Instant::now() + timeout.min(OSC_REPLY_TIMEOUT)),
+            held_key: None,
         }
     }
 
@@ -84,11 +93,24 @@ impl Parser {
             [0x1b] | [0x1b, b']', ..] => ESCAPE_TIMEOUT,
             _ => return,
         };
-        self.pending_escape_deadline =
-            Some(Instant::now() + delay).max(self.startup_colors.prefix_deadline(&self.buffer));
+        self.pending_escape_deadline = Some(Instant::now() + delay);
+    }
+
+    pub(super) fn clear_pending_escape(&mut self) {
+        self.pending_escape_deadline = None;
+        self.startup_colors.held_key = None;
     }
 
     pub(super) fn interrupt_pending_osc(&mut self, byte: u8) {
+        if self.startup_colors.held_key.is_some() {
+            // After a keyboard timeout only an OSC selector can continue the
+            // prefix. This includes duplicate replies and other OSC commands.
+            match (self.buffer.as_slice(), byte) {
+                (b"\x1b", b']') | ([0x1b, b']', ..], b'0'..=b'9') => {}
+                ([0x1b, b']', _, ..], b';') => self.startup_colors.held_key = None,
+                _ => self.resolve_pending_escape(),
+            }
+        }
         if self.buffer == b"\x1b"
             && matches!(byte, 0x03 | 0x04)
             && self.startup_colors.prefix_deadline(&self.buffer).is_some()
@@ -128,31 +150,51 @@ impl Parser {
             && suffix.iter().find(|b| !b.is_ascii_digit()) == Some(&b';')
     }
 
+    /// A late ']' cannot turn an Escape that already timed out into Alt+].
+    fn pending_key(&self) -> EscapeKey {
+        match self.startup_colors.held_key {
+            Some(key) => key,
+            None if self.buffer == b"\x1b" => EscapeKey::Escape,
+            None => {
+                debug_assert!(self.buffer.starts_with(b"\x1b]"));
+                EscapeKey::AltBracket
+            }
+        }
+    }
+
     fn resolve_pending_escape(&mut self) {
-        self.pending_escape_deadline = None;
+        let key = self.pending_key();
+        self.clear_pending_escape();
         if self.has_osc_selector() {
             // Keep truncated terminal replies out of keyboard input.
             self.buffer.clear();
-        } else if self.buffer == b"\x1b" {
-            self.internal_events
-                .push_back(InternalEvent::Event(Event::Key(KeyCode::Esc.into())));
+            return;
+        }
+        let (key, consumed) = match key {
+            EscapeKey::Escape => (KeyCode::Esc.into(), 1),
+            EscapeKey::AltBracket => (KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT), 2),
+        };
+        self.internal_events
+            .push_back(InternalEvent::Event(Event::Key(key)));
+        // Decode the suffix exactly as live input, retaining partial UTF-8.
+        if self.buffer.len() == consumed {
             self.buffer.clear();
         } else {
-            debug_assert!(self.buffer.starts_with(b"\x1b]"));
-            self.internal_events
-                .push_back(InternalEvent::Event(Event::Key(KeyEvent::new(
-                    KeyCode::Char(']'),
-                    KeyModifiers::ALT,
-                ))));
-            // Decode the suffix exactly as live input, retaining partial UTF-8.
             let pending = std::mem::take(&mut self.buffer);
-            self.advance(&pending[2..], false);
+            self.advance(&pending[consumed..], false);
         }
     }
 
     pub(super) fn finish_pending_escape(&mut self) -> Option<InternalEvent> {
         if self.pending_escape_expired() {
-            self.resolve_pending_escape();
+            if let Some(deadline) = self.startup_colors.prefix_deadline(&self.buffer) {
+                // The reader observed an idle gap. Remember the key it would
+                // have emitted, even if another fragment arrives before expiry.
+                self.startup_colors.held_key = Some(self.pending_key());
+                self.pending_escape_deadline = Some(deadline);
+            } else {
+                self.resolve_pending_escape();
+            }
         }
         self.next()
     }
@@ -170,7 +212,7 @@ mod tests {
         InternalEvent::Event(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)))
     }
 
-    fn alt_bracket() -> InternalEvent {
+    pub(super) fn alt_bracket() -> InternalEvent {
         key(']', KeyModifiers::ALT)
     }
 
@@ -363,9 +405,16 @@ mod tests {
 
 #[cfg(test)]
 mod startup_color_tests {
-    use super::*;
-    use crate::event::{PendingColorReplies, source::EventSource};
     use std::io::Write;
+
+    use crate::event::{PendingColorReplies, source::EventSource, sys::unix::parse::parse_event};
+
+    use super::*;
+
+    const FOREGROUND: PendingColorReplies = PendingColorReplies {
+        foreground: true,
+        background: false,
+    };
 
     #[test]
     fn explicit_replay_respects_empty_and_expired_budgets() {
@@ -391,6 +440,83 @@ mod startup_color_tests {
                 ))))
             );
         }
+    }
+
+    #[test]
+    fn delayed_typing_after_escape_is_not_a_key_sequence() {
+        for text in ["x", "Open", "[A", "]1x"] {
+            let (mut reader, mut writer) = super::super::tests::source_with_input();
+            reader.buffer_input_with_pending_color_replies(
+                b"\x1b",
+                FOREGROUND,
+                Duration::from_secs(1),
+                &mut Default::default(),
+            );
+            assert_eq!(reader.try_read(Some(ESCAPE_TIMEOUT * 3)).unwrap(), None);
+            writer.write_all(text.as_bytes()).unwrap();
+            for byte in b"\x1b".iter().chain(text.as_bytes()) {
+                assert_eq!(
+                    reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+                    parse_event(std::slice::from_ref(byte), false).unwrap(),
+                    "input {text:?}"
+                );
+            }
+            assert_eq!(reader.try_read(Some(Duration::ZERO)).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn queued_continuation_still_wins_before_an_idle_poll() {
+        let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_startup_color_replies(FOREGROUND, Duration::from_secs(1));
+        reader.parser.buffer_external_input(b"\x1b");
+        reader.parser.pending_escape_deadline = Some(Instant::now());
+        writer.write_all(b"[A").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Up.into())))
+        );
+    }
+
+    fn after_keyboard_timeout(prefix: &[u8]) -> Parser {
+        let mut parser = Parser {
+            startup_colors: StartupColors::new(FOREGROUND, Duration::from_secs(1)),
+            ..Parser::default()
+        };
+        parser.buffer_external_input(prefix);
+        parser.pending_escape_deadline = Some(Instant::now());
+        assert_eq!(parser.finish_pending_escape(), None);
+        parser
+    }
+
+    #[test]
+    fn delayed_bracket_keeps_the_original_key_across_reads() {
+        for (prefix, suffix) in [(b"\x1b".as_slice(), b"]1".as_slice()), (b"\x1b]", b"1")] {
+            let mut parser = after_keyboard_timeout(prefix);
+            parser.buffer_external_input(suffix);
+            parser.pending_escape_deadline = Some(Instant::now());
+            assert_eq!(parser.finish_pending_escape(), None);
+            parser.buffer_external_input(b"x");
+            if prefix == b"\x1b" {
+                assert_eq!(parser.next(), parse_event(b"\x1b", false).unwrap());
+                assert_eq!(parser.next(), parse_event(b"]", false).unwrap());
+            } else {
+                assert_eq!(parser.next(), Some(super::tests::alt_bracket()));
+            }
+            assert_eq!(parser.next(), parse_event(b"1", false).unwrap());
+            assert_eq!(parser.next(), parse_event(b"x", false).unwrap());
+            assert_eq!(parser.next(), None);
+        }
+    }
+
+    #[test]
+    fn unrelated_osc_replies_stay_out_of_keyboard_input() {
+        let mut parser = after_keyboard_timeout(b"\x1b");
+        parser.buffer_external_input(b"]52;");
+        parser.buffer_external_input(b"payload\x07x");
+        assert_eq!(parser.next(), parse_event(b"x", false).unwrap());
+        assert_eq!(parser.next(), None);
+        assert!(parser.startup_colors.pending.foreground);
     }
 
     #[test]

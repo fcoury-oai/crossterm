@@ -101,8 +101,14 @@ impl EventSource for UnixInternalEventSource {
                     }
                 }
                 if self.events.is_empty() {
-                    // No readiness events = timeout
-                    return Ok(self.parser.finish_pending_escape());
+                    // The keyboard deadline can expire while the reader is
+                    // still waiting for a startup color reply.
+                    let event = self.parser.finish_pending_escape();
+                    if event.is_none() && self.parser.has_pending_escape_key() && !timeout.elapsed()
+                    {
+                        continue;
+                    }
+                    return Ok(event);
                 }
                 self.pending_events
                     .extend(self.events.iter().map(mio::event::Event::token));
@@ -318,7 +324,7 @@ impl Parser {
             self.buffer.clear();
         }
         self.internal_events.clear();
-        self.pending_escape_deadline = None;
+        self.clear_pending_escape();
         match self.discarded_sequence {
             Some(DiscardedSequence::PasteStart(_) | DiscardedSequence::PasteBody(_)) => {
                 InputDiscardStatus::BracketedPasteInProgress
