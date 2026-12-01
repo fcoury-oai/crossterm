@@ -36,6 +36,11 @@ pub(crate) trait EventSource: Sync + Send {
         timeout: Duration,
     ) -> io::Result<Option<super::Win32InputMode>>;
 
+    #[cfg(windows)]
+    fn prepare_windows_input_handoff(&mut self, _timeout: Duration) -> io::Result<bool> {
+        Ok(false)
+    }
+
     #[cfg(unix)]
     fn expect_startup_color_replies(
         &mut self,

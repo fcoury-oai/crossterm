@@ -159,6 +159,10 @@ impl VtInput {
         !self.buffer.is_empty() || !self.report.is_empty()
     }
 
+    pub(crate) fn has_incomplete_input(&self) -> bool {
+        self.is_buffering() || self.high_surrogate.is_some()
+    }
+
     fn emit(&mut self, event: InternalEvent) {
         if !self.discarding && matches!(event, InternalEvent::Event(_)) {
             self.events.push_back(event);

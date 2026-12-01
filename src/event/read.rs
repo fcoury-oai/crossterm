@@ -71,6 +71,14 @@ impl InternalEventReader {
             .prepare_windows_framed_paste(timeout)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn prepare_windows_input_handoff(&mut self, timeout: Duration) -> io::Result<bool> {
+        self.source
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?
+            .prepare_windows_input_handoff(timeout)
+    }
+
     pub(crate) fn discard_buffered_input(&mut self) -> io::Result<InputDiscardStatus> {
         let source = self
             .source

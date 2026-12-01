@@ -289,6 +289,23 @@ pub fn prepare_windows_framed_paste(timeout: Duration) -> std::io::Result<Option
     }
 }
 
+/// Wait for a complete Windows input boundary before handing the console to another reader.
+///
+/// Pause all event streams first and leave the console in its current input mode. Decoded
+/// events and partial frames are retained, including when the deadline expires. A successful
+/// result observes a complete parser boundary and an empty console queue; it cannot prevent
+/// new input from arriving after the call returns. Only change console modes after success.
+#[cfg(windows)]
+pub fn prepare_windows_input_handoff(timeout: Duration) -> std::io::Result<bool> {
+    let start = std::time::Instant::now();
+    match internal::try_lock_event_reader_for(timeout) {
+        Some(mut reader) => {
+            reader.prepare_windows_input_handoff(timeout.saturating_sub(start.elapsed()))
+        }
+        None => Ok(false),
+    }
+}
+
 /// Default-color replies still outstanding when an external terminal probe stops reading.
 #[cfg(unix)]
 #[derive(Debug, Default, Clone, Copy)]

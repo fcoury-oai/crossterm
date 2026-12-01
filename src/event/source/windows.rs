@@ -183,6 +183,35 @@ impl EventSource for WindowsEventSource {
         Ok(None)
     }
 
+    fn prepare_windows_input_handoff(&mut self, timeout: Duration) -> std::io::Result<bool> {
+        let budget = PollTimeout::new(Some(timeout));
+        // Bound work even when a producer continuously fills the console queue.
+        let mut batches = 0;
+        loop {
+            let pending = self.console.number_of_console_input_events()?;
+            if pending == 0 {
+                self.input.flush_escape();
+            }
+            if pending == 0 && !self.input.has_incomplete_input() && self.surrogate_buffer.is_none()
+            {
+                return Ok(true);
+            }
+            if budget.elapsed() || batches == 128 {
+                return Ok(false);
+            }
+            if pending != 0 {
+                self.read_available()?;
+                batches += 1;
+                continue;
+            }
+            match self.poll.poll(self.input.timeout(budget.leftover())) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     fn discard_buffered_input(&mut self) -> InputDiscardStatus {
         self.surrogate_buffer = None;
         self.input.discard()
