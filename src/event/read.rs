@@ -12,6 +12,11 @@ use crate::event::{
     filter::Filter, internal::InternalEvent, source::EventSource, timeout::PollTimeout,
 };
 
+#[cfg(unix)]
+pub(super) fn is_cell_size_report(event: &InternalEvent) -> bool {
+    matches!(event, InternalEvent::Event(super::Event::CellSize(_, _)))
+}
+
 /// Can be used to read `InternalEvent`s.
 pub(crate) struct InternalEventReader {
     events: VecDeque<InternalEvent>,
@@ -68,8 +73,11 @@ impl InternalEventReader {
             .as_mut()
             .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?;
         let status = source.discard_buffered_input();
-        self.events.clear();
-        self.skipped_events.clear();
+        // A dropped EventStream worker may finish polling while a caller waits
+        // for this lock. Keep its decoded reply so the outstanding query owner
+        // can retire it after the handoff, even if the caller's poll timed out.
+        self.events.retain(is_cell_size_report);
+        self.skipped_events.retain(is_cell_size_report);
         Ok(status)
     }
 
@@ -646,6 +654,33 @@ mod tests {
         assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
         assert!(reader.read(&InternalEventFilter).is_err());
         assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_preserves_cell_reports_queued_after_an_empty_poll() {
+        let mut reader = InternalEventReader {
+            events: VecDeque::new(),
+            source: Some(Box::new(FakeSource::with_events(&[]))),
+            skipped_events: Vec::new(),
+        };
+        assert!(
+            !reader
+                .poll(Some(Duration::ZERO), &InternalEventFilter)
+                .unwrap()
+        );
+        let report = InternalEvent::Event(Event::CellSize(10, 20));
+        let key = InternalEvent::Event(Event::Key(crate::event::KeyCode::Char('y').into()));
+        // Model the old asynchronous worker completing between poll and discard.
+        reader.events.extend([key.clone(), report.clone()]);
+        reader.skipped_events.extend([key, report.clone()]);
+        assert_eq!(
+            reader.discard_buffered_input().unwrap(),
+            super::InputDiscardStatus::Complete
+        );
+        assert_eq!(reader.events, VecDeque::from([report.clone()]));
+        assert_eq!(reader.skipped_events, vec![report.clone()]);
+        assert_eq!(reader.read(&InternalEventFilter).unwrap(), report);
     }
 
     #[derive(Default)]

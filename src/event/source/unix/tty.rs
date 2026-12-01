@@ -356,7 +356,8 @@ impl Parser {
         if !self.buffer.starts_with(SGR_MOUSE) {
             self.buffer.clear();
         }
-        self.internal_events.clear();
+        self.internal_events
+            .retain(crate::event::read::is_cell_size_report);
         self.clear_pending_escape();
         match self.discarded_sequence {
             Some(DiscardedSequence::PasteStart(_) | DiscardedSequence::PasteBody(_)) => {
@@ -928,6 +929,21 @@ mod tests {
             source.try_read(Some(Duration::ZERO)).unwrap(),
             Some(InternalEvent::Event(Event::Key(KeyCode::Up.into())))
         );
+    }
+
+    #[test]
+    fn discard_keeps_decoded_cell_report_but_removes_keys() {
+        let (mut source, _writer) = source_with_input();
+        source.parser.advance(b"y\x1b[6;20;10tn", false);
+        assert_eq!(
+            source.discard_buffered_input(),
+            InputDiscardStatus::Complete
+        );
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(InternalEvent::Event(Event::CellSize(10, 20)))
+        );
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
     }
 
     #[test]
