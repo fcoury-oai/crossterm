@@ -123,23 +123,16 @@ impl EventSource for UnixInternalEventSource {
                         }
                         loop {
                             match self.tty_fd.read(&mut self.tty_buffer) {
-                                Ok(read_count) => {
-                                    if read_count > 0 {
-                                        self.parser
-                                            .buffer_external_input(&self.tty_buffer[..read_count]);
-                                    }
+                                Ok(0) => break,
+                                Ok(read_count) => self
+                                    .parser
+                                    .buffer_external_input(&self.tty_buffer[..read_count]),
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                    continue;
                                 }
-                                Err(e) => {
-                                    // No more data to read at the moment. We will receive another event
-                                    if e.kind() == io::ErrorKind::WouldBlock {
-                                        break;
-                                    }
-                                    // once more data is available to read.
-                                    else if e.kind() == io::ErrorKind::Interrupted {
-                                        continue;
-                                    }
-                                }
-                            };
+                                Err(error) => return Err(error),
+                            }
 
                             let unread_bytes = super::unread_bytes(&self.tty_fd)?;
                             let event = self.parser.next();
@@ -1110,3 +1103,7 @@ mod tests {
         producer.join().unwrap();
     }
 }
+
+#[cfg(all(test, feature = "event-stream"))]
+#[path = "mio_readiness_tests.rs"]
+mod readiness_tests;
