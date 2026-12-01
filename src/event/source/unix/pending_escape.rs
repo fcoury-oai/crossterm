@@ -459,8 +459,11 @@ mod startup_color_tests {
         assert!(parser.startup_colors.pending.background);
         parser.buffer_external_input(b"\x1b]10;again\x07");
         assert!(parser.startup_colors.pending.background);
-        parser.buffer_external_input(b"\x1b[200~\x1b]11;paste\x07\x1b[201~");
-        assert!(parser.startup_colors.pending.background);
+        #[cfg(feature = "bracketed-paste")]
+        {
+            parser.buffer_external_input(b"\x1b[200~\x1b]11;paste\x07\x1b[201~");
+            assert!(parser.startup_colors.pending.background);
+        }
         parser.buffer_external_input(b"\x1b]11;unsupported\x1b\\\x1b]");
         assert!(!parser.startup_colors.pending.background);
         assert!(
