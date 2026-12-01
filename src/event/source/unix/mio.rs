@@ -180,6 +180,14 @@ impl EventSource for UnixInternalEventSource {
         }
     }
 
+    fn expect_startup_color_replies(
+        &mut self,
+        pending: crate::event::PendingColorReplies,
+        timeout: Duration,
+    ) {
+        self.parser.startup_colors = pending_escape::StartupColors::new(pending, timeout);
+    }
+
     fn buffer_input(&mut self, input: &[u8], events: &mut VecDeque<InternalEvent>) {
         self.parser.buffer_replayed_input(input);
         events.extend(
@@ -228,6 +236,7 @@ struct Parser {
     internal_events: VecDeque<InternalEvent>,
     pending_escape_deadline: Option<Instant>,
     replayed_color_prefix: bool,
+    startup_colors: pending_escape::StartupColors,
     discarded_sequence: Option<DiscardedSequence>,
 }
 
@@ -253,6 +262,7 @@ impl Default for Parser {
             internal_events: VecDeque::with_capacity(128),
             pending_escape_deadline: None,
             replayed_color_prefix: false,
+            startup_colors: pending_escape::StartupColors::default(),
             discarded_sequence: None,
         }
     }
@@ -408,6 +418,9 @@ impl Parser {
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
+                    if let InternalEvent::OscColor { slot, .. } = &ie {
+                        self.startup_colors.finish(*slot);
+                    }
                     self.internal_events.push_back(ie);
                     self.buffer.clear();
                 }

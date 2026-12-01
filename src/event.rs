@@ -256,6 +256,36 @@ pub fn buffer_input(input: &[u8]) -> std::io::Result<()> {
     internal::lock_event_reader().buffer_input(input)
 }
 
+/// Default-color replies still outstanding when an external terminal probe stops reading.
+#[cfg(unix)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PendingColorReplies {
+    /// An OSC 10 reply has not completed.
+    pub foreground: bool,
+    /// An OSC 11 reply has not completed.
+    pub background: bool,
+}
+
+/// Replay probe input and retain ownership of outstanding default-color replies.
+///
+/// Pause all event streams first, as for [`buffer_input`]. `timeout` is the remaining
+/// reply budget, capped at two seconds; incoming keys do not renew it. Matching completed
+/// replies retire their slots immediately. While a reply is outstanding, an ambiguous
+/// Escape or Alt+] prefix may wait until that budget expires. Outside this window both
+/// keep their normal keyboard deadlines.
+/// This also arms the reader when `input` is empty, for replies that have not started yet.
+#[cfg(unix)]
+pub fn buffer_input_with_pending_color_replies(
+    input: &[u8],
+    pending: PendingColorReplies,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let start = std::time::Instant::now();
+    let mut reader = internal::lock_event_reader();
+    reader.expect_startup_color_replies(pending, timeout.saturating_sub(start.elapsed()))?;
+    reader.buffer_input(input)
+}
+
 /// Whether discarding buffered input encountered an incomplete control sequence.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

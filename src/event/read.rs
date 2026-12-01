@@ -38,6 +38,19 @@ impl Default for InternalEventReader {
 
 impl InternalEventReader {
     #[cfg(unix)]
+    pub(crate) fn expect_startup_color_replies(
+        &mut self,
+        pending: super::PendingColorReplies,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        self.source
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?
+            .expect_startup_color_replies(pending, timeout);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     pub(crate) fn buffer_input(&mut self, input: &[u8]) -> io::Result<()> {
         let source = self
             .source

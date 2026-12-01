@@ -18,6 +18,36 @@ fn is_color_prefix(input: &[u8]) -> bool {
     !input.is_empty() && (b"\x1b]10;".starts_with(input) || b"\x1b]11;".starts_with(input))
 }
 
+#[derive(Debug, Default)]
+pub(super) struct StartupColors {
+    pending: crate::event::PendingColorReplies,
+    deadline: Option<Instant>,
+}
+
+impl StartupColors {
+    pub(super) fn new(pending: crate::event::PendingColorReplies, timeout: Duration) -> Self {
+        Self {
+            pending,
+            deadline: Some(Instant::now() + timeout.min(OSC_REPLY_TIMEOUT)),
+        }
+    }
+
+    pub(super) fn finish(&mut self, slot: u8) {
+        match slot {
+            10 => self.pending.foreground = false,
+            11 => self.pending.background = false,
+            _ => {}
+        }
+    }
+
+    fn prefix_deadline(&self, input: &[u8]) -> Option<Instant> {
+        let matches = self.pending.foreground && b"\x1b]10;".starts_with(input)
+            || self.pending.background && b"\x1b]11;".starts_with(input);
+        self.deadline
+            .filter(|deadline| matches && *deadline > Instant::now())
+    }
+}
+
 impl Parser {
     pub(super) fn buffer_replayed_input(&mut self, buffer: &[u8]) {
         self.advance(buffer, true);
@@ -47,10 +77,17 @@ impl Parser {
             [0x1b] | [0x1b, b']', ..] => ESCAPE_TIMEOUT,
             _ => return,
         };
-        self.pending_escape_deadline = Some(Instant::now() + delay);
+        self.pending_escape_deadline =
+            Some(Instant::now() + delay).max(self.startup_colors.prefix_deadline(&self.buffer));
     }
 
     pub(super) fn interrupt_pending_osc(&mut self, byte: u8) {
+        if self.buffer == b"\x1b"
+            && matches!(byte, 0x03 | 0x04)
+            && self.startup_colors.prefix_deadline(&self.buffer).is_some()
+        {
+            self.resolve_pending_escape();
+        }
         if !self.buffer.starts_with(b"\x1b]") {
             return;
         }
@@ -310,5 +347,139 @@ mod tests {
                 InternalEvent::Event(Event::Paste("literal\x1b]\x03".into())),
             ],
         );
+    }
+}
+
+#[cfg(test)]
+mod startup_color_tests {
+    use super::*;
+    use crate::event::{PendingColorReplies, source::EventSource};
+    use std::io::Write;
+
+    #[test]
+    fn entirely_late_color_reply_survives_active_reads_after_a_key() {
+        for slot in [10, 11] {
+            for prefix in [b"\x1b".as_slice(), b"\x1b]", b"\x1b]1"] {
+                for end in [b"\x07".as_slice(), b"\x1b\\"] {
+                    let (mut reader, mut writer) = super::super::tests::source_with_input();
+                    reader.expect_startup_color_replies(
+                        PendingColorReplies {
+                            foreground: slot == 10,
+                            background: slot == 11,
+                        },
+                        Duration::from_secs(1),
+                    );
+                    reader.buffer_input(b"", &mut Default::default());
+                    writer.write_all(b"Q").unwrap();
+                    assert!(matches!(
+                        reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+                        Some(InternalEvent::Event(Event::Key(KeyEvent {
+                            code: KeyCode::Char('Q'),
+                            ..
+                        })))
+                    ));
+                    writer.write_all(prefix).unwrap();
+                    let until = Instant::now() + Duration::from_millis(60);
+                    while Instant::now() < until {
+                        assert_eq!(
+                            reader.try_read(Some(Duration::from_millis(5))).unwrap(),
+                            None
+                        );
+                    }
+                    let mut reply = format!("\x1b]{slot};rgb:1111/2222/3333").into_bytes();
+                    reply.extend_from_slice(end);
+                    writer.write_all(&reply[prefix.len()..]).unwrap();
+                    assert!(
+                        matches!(reader.try_read(Some(Duration::from_millis(100))).unwrap(), Some(InternalEvent::OscColor { slot: actual, .. }) if actual == slot)
+                    );
+                    writer.write_all(b"\x1b]").unwrap();
+                    assert_eq!(
+                        reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+                        Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                            KeyCode::Char(']'),
+                            KeyModifiers::ALT
+                        ))))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_slots_retire_independently_even_for_unsupported_payloads() {
+        let mut parser = Parser::default();
+        parser.startup_colors = StartupColors::new(
+            PendingColorReplies {
+                foreground: true,
+                background: true,
+            },
+            Duration::from_secs(1),
+        );
+        parser.buffer_external_input(b"\x1b]10;unsupported\x07");
+        assert!(!parser.startup_colors.pending.foreground);
+        assert!(parser.startup_colors.pending.background);
+        parser.buffer_external_input(b"\x1b]10;again\x07");
+        assert!(parser.startup_colors.pending.background);
+        parser.buffer_external_input(b"\x1b[200~\x1b]11;paste\x07\x1b[201~");
+        assert!(parser.startup_colors.pending.background);
+        parser.buffer_external_input(b"\x1b]11;unsupported\x1b\\\x1b]");
+        assert!(!parser.startup_colors.pending.background);
+        assert!(
+            parser.pending_escape_deadline.unwrap() <= Instant::now() + Duration::from_millis(25)
+        );
+    }
+
+    #[test]
+    fn startup_budget_does_not_renew_and_interrupts_remain_responsive() {
+        let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_startup_color_replies(
+            PendingColorReplies {
+                foreground: false,
+                background: true,
+            },
+            Duration::from_millis(60),
+        );
+        writer.write_all(b"\x1b]").unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_millis(250))).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char(']'),
+                KeyModifiers::ALT
+            ))))
+        );
+        assert!(start.elapsed() < Duration::from_millis(200));
+        for key in [0x03, 0x04] {
+            reader.expect_startup_color_replies(
+                PendingColorReplies {
+                    foreground: true,
+                    background: true,
+                },
+                Duration::from_secs(1),
+            );
+            writer.write_all(b"\x1b").unwrap();
+            let until = Instant::now() + Duration::from_millis(60);
+            while Instant::now() < until {
+                assert_eq!(
+                    reader.try_read(Some(Duration::from_millis(5))).unwrap(),
+                    None
+                );
+            }
+            writer.write_all(&[key]).unwrap();
+            assert!(matches!(
+                reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+                Some(InternalEvent::Event(Event::Key(KeyEvent {
+                    code: KeyCode::Esc,
+                    ..
+                })))
+            ));
+            assert!(matches!(
+                reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+                Some(InternalEvent::Event(Event::Key(KeyEvent {
+                    modifiers: KeyModifiers::CONTROL,
+                    ..
+                })))
+            ));
+        }
     }
 }
