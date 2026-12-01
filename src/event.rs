@@ -346,7 +346,8 @@ pub fn buffer_input_with_pending_color_replies(
 /// Whether discarding buffered input encountered an incomplete control sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputDiscardStatus {
-    /// Buffered events and incomplete input sequences were fully discarded.
+    /// Buffered user-input events and incomplete input sequences were fully discarded.
+    /// Decoded cell-size reports remain available for their outstanding query owners.
     Complete,
     /// A bracketed paste started before the discard and has not finished yet.
     BracketedPasteInProgress,
@@ -354,7 +355,11 @@ pub enum InputDiscardStatus {
     ControlSequenceInProgress,
 }
 
-/// Discard decoded events while preserving incomplete escape-sequence boundaries.
+/// Discard decoded user-input events while preserving incomplete escape-sequence boundaries.
+///
+/// Decoded [`Event::CellSize`] reports are retained so their owners can retire outstanding queries.
+/// A false [`poll`] result may only mean it timed out acquiring the reader lock; a shutting-down
+/// event worker can still enqueue a reply before this operation acquires that lock.
 ///
 /// This does not flush the operating system's terminal input queue. Callers that need a clean
 /// input boundary should drain it through the event reader. If an incomplete bracketed paste or

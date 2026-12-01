@@ -49,18 +49,63 @@ fn acknowledgement_and_partial_paste_timeout_can_resume() {
 }
 
 #[test]
+fn acknowledgement_releases_the_query_deadline_for_literal_escape() {
+    for (case, key) in [
+        ("query-escape", b"\x1b".as_slice()),
+        ("query-alt", b"\x1b]"),
+    ] {
+        let mut terminal = Terminal::start(case);
+        terminal.wait_for(b"\x1b[c");
+        let mut response = b"\x1b[?1;2c".to_vec();
+        response.extend_from_slice(key);
+        terminal.write(&response);
+        terminal.wait_for(b"HANDOFF_DONE");
+        terminal.write(b"x");
+        terminal.wait_for(b"HANDOFF_SUCCESS");
+        assert!(terminal.child.wait().unwrap().success());
+    }
+}
+
+#[test]
 #[ignore = "child process for the controlling-terminal tests"]
 fn handoff_child() {
     let case = std::env::var("CROSSTERM_HANDOFF_TEST").unwrap();
     crossterm::terminal::enable_raw_mode().unwrap();
+    if case.starts_with("query-") {
+        event::buffer_input_with_pending_color_replies(
+            b"",
+            event::PendingColorReplies {
+                foreground: true,
+                background: true,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let stream = crossterm::event::TerminalEventStream::default();
+        assert!(stream.prepare_color_query());
+        drop(stream);
+    }
     let mut handoff = ColorReportHandoff::default();
     if case == "timeout" {
         assert!(!handoff.drain(Duration::from_millis(120)).unwrap());
         println!("HANDOFF_TIMEOUT");
     }
-    assert!(handoff.drain(Duration::from_secs(2)).unwrap());
+    let timeout = if case.starts_with("query-") {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(2)
+    };
+    assert!(handoff.drain(timeout).unwrap());
     println!("HANDOFF_DONE");
-    assert_eq!(event::read().unwrap(), Event::Paste("first-last".into()));
+    let expected = match case.as_str() {
+        "query-escape" => Event::Key(KeyCode::Esc.into()),
+        "query-alt" => Event::Key(event::KeyEvent::new(
+            KeyCode::Char(']'),
+            event::KeyModifiers::ALT,
+        )),
+        _ => Event::Paste("first-last".into()),
+    };
+    assert_eq!(event::read().unwrap(), expected);
     assert_eq!(
         event::read().unwrap(),
         Event::Key(KeyCode::Char('x').into())

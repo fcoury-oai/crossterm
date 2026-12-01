@@ -2,7 +2,7 @@
 //! ambiguity window until a numeric selector and semicolon identify a reply.
 //! Replayed partial OSC 10/11 selectors get the reply budget across the
 //! startup-reader handoff. After the keyboard deadline, only an OSC
-//! selector can still claim a key held for a startup reply.
+//! selector can still claim a key held for a startup or live reply.
 //! Completed replies (including unsupported ones) still take the normal path.
 
 use std::time::{Duration, Instant};
@@ -23,6 +23,34 @@ fn is_color_prefix(input: &[u8]) -> bool {
 enum EscapeKey {
     Escape,
     AltBracket,
+}
+
+#[cfg(feature = "event-stream")]
+#[derive(Debug, Default)]
+pub(super) struct ColorQueries {
+    pending: usize,
+    deadline: Option<Instant>,
+}
+
+#[cfg(feature = "event-stream")]
+impl ColorQueries {
+    pub(super) fn begin(&mut self) {
+        // A key deadline can expire while its batch's status is still in flight.
+        self.pending = self.pending.saturating_add(1);
+        self.deadline = Some(Instant::now() + OSC_REPLY_TIMEOUT);
+    }
+
+    pub(super) fn finish(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
+        if self.pending == 0 {
+            self.deadline = None;
+        }
+    }
+
+    fn prefix_deadline(&self, input: &[u8]) -> Option<Instant> {
+        self.deadline
+            .filter(|deadline| *deadline > Instant::now() && is_color_prefix(input))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -96,9 +124,29 @@ impl Parser {
         self.pending_escape_deadline = Some(Instant::now() + delay);
     }
 
+    /// Return the latest deadline for a startup or live query that could match this prefix.
+    fn color_reply_deadline(&self) -> Option<Instant> {
+        let deadline = self.startup_colors.prefix_deadline(&self.buffer);
+        #[cfg(feature = "event-stream")]
+        let deadline = deadline.max(self.color_queries.prefix_deadline(&self.buffer));
+        deadline
+    }
+
     pub(super) fn clear_pending_escape(&mut self) {
         self.pending_escape_deadline = None;
         self.startup_colors.held_key = None;
+    }
+
+    #[cfg(feature = "event-stream")]
+    pub(super) fn finish_color_handoff(&mut self) {
+        self.color_queries = ColorQueries::default();
+        // An ordered handoff marker also follows any outstanding startup replies.
+        self.startup_colors = StartupColors::default();
+        // A key can follow the marker in the same read. Remove its query
+        // extension without extending any existing key or OSC deadline.
+        let previous = self.pending_escape_deadline;
+        self.arm_escape_timeout();
+        self.pending_escape_deadline = previous.min(self.pending_escape_deadline);
     }
 
     pub(super) fn interrupt_pending_osc(&mut self, byte: u8) {
@@ -113,7 +161,7 @@ impl Parser {
         }
         if self.buffer == b"\x1b"
             && matches!(byte, 0x03 | 0x04)
-            && self.startup_colors.prefix_deadline(&self.buffer).is_some()
+            && self.color_reply_deadline().is_some()
         {
             self.resolve_pending_escape();
         }
@@ -187,7 +235,7 @@ impl Parser {
 
     pub(super) fn finish_pending_escape(&mut self) -> Option<InternalEvent> {
         if self.pending_escape_expired() {
-            if let Some(deadline) = self.startup_colors.prefix_deadline(&self.buffer) {
+            if let Some(deadline) = self.color_reply_deadline() {
                 // The reader observed an idle gap. Remember the key it would
                 // have emitted, even if another fragment arrives before expiry.
                 self.startup_colors.held_key = Some(self.pending_key());
@@ -345,6 +393,63 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn live_color_query_preserves_typing_and_interrupts_after_escape() {
+        let mut parser = Parser::default();
+        parser.color_queries.begin();
+        parser.buffer_external_input(b"\x1b");
+        parser.pending_escape_deadline = Some(Instant::now());
+        assert_eq!(parser.finish_pending_escape(), None);
+        parser.buffer_external_input(b"Open");
+        assert_eq!(parser.next(), parse_event(b"\x1b", false).unwrap());
+        for byte in b"Open" {
+            assert_eq!(parser.next(), parse_event(&[*byte], false).unwrap());
+        }
+        for (byte, c) in [(3, 'c'), (4, 'd')] {
+            parser.buffer_external_input(&[0x1b, byte]);
+            assert_eq!(parser.next(), parse_event(b"\x1b", false).unwrap());
+            assert_eq!(parser.next(), Some(key(c, KeyModifiers::CONTROL)));
+        }
+        assert_eq!(parser.next(), None);
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn outstanding_color_query_protects_the_selector_until_its_status_reply() {
+        let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_color_replies();
+        // Expiry restores the keyboard timeout without cancelling an in-flight status.
+        reader.parser.color_queries.deadline = Some(Instant::now());
+        writer.write_all(b"\x1b]").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_secs(1))).unwrap(),
+            Some(alt_bracket())
+        );
+        reader.expect_color_replies();
+        writer.write_all(b"\x1b[?2031;1$y\x1b]").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_secs(1))).unwrap(),
+            Some(InternalEvent::ColorSchemeReporting(1))
+        );
+        assert_eq!(reader.try_read(Some(ESCAPE_TIMEOUT * 3)).unwrap(), None);
+        writer
+            .write_all(b"11;rgb:ff/ff/ff\x07\x1b[?2031;1$y\x1b]")
+            .unwrap();
+        let reply = parse_event(b"\x1b]11;rgb:ff/ff/ff\x07", false).unwrap();
+        for event in [
+            reply,
+            Some(InternalEvent::ColorSchemeReporting(1)),
+            Some(alt_bracket()),
+        ] {
+            assert_eq!(
+                reader.try_read(Some(Duration::from_secs(1))).unwrap(),
+                event
+            );
+        }
+        assert_eq!(reader.try_read(Some(Duration::ZERO)).unwrap(), None);
+    }
+
     #[test]
     fn split_enhanced_interrupt_gets_its_own_escape_window() {
         let mut parser = Parser::default();
@@ -355,6 +460,54 @@ mod tests {
         assert_eq!(
             parser.collect::<Vec<_>>(),
             [alt_bracket(), key('c', KeyModifiers::CONTROL)]
+        );
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn transition_discard_waits_for_escape_but_strict_discard_quarantines_it() {
+        use crate::event::{InputDiscardStatus, filter::EventFilter, read::InternalEventReader};
+
+        let (source, _writer) = super::super::tests::source_with_input();
+        let mut reader = InternalEventReader::with_test_source(source);
+        assert!(reader.prepare_color_query());
+        reader.buffer_input(b"\x1b").unwrap();
+        assert_eq!(
+            reader.discard_buffered_input_after_poll().unwrap(),
+            InputDiscardStatus::ControlSequenceInProgress
+        );
+        reader.buffer_input(b"y").unwrap();
+        assert_eq!(
+            reader.try_read(&EventFilter),
+            Some(key('y', KeyModifiers::ALT))
+        );
+
+        reader.buffer_input(b"\x1b").unwrap();
+        assert_eq!(
+            reader.discard_buffered_input().unwrap(),
+            InputDiscardStatus::BracketedPasteInProgress
+        );
+        reader.buffer_input(b"yx").unwrap();
+        assert_eq!(
+            reader.try_read(&EventFilter),
+            Some(key('x', KeyModifiers::NONE))
+        );
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn handoff_releases_a_key_buffered_after_the_marker_when_a_status_was_lost() {
+        let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_color_replies();
+        writer.write_all(b"\x1b[?62;22c\x1b]").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_secs(1))).unwrap(),
+            Some(InternalEvent::PrimaryDeviceAttributes)
+        );
+        reader.finish_color_handoff();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_secs(1))).unwrap(),
+            Some(alt_bracket())
         );
     }
 

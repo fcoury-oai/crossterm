@@ -8,6 +8,7 @@ use mio::{Events, Interest, Poll, Token, unix::SourceFd};
 use signal_hook_mio::v1_0::Signals;
 
 use super::{DiscardedSequence, SGR_MOUSE, advance_sgr_mouse};
+use crate::event::source::ReadGoal;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
@@ -79,12 +80,23 @@ impl UnixInternalEventSource {
 
 impl EventSource for UnixInternalEventSource {
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
+        self.read_until(timeout, ReadGoal::Event)
+    }
+
+    fn read_until(
+        &mut self,
+        timeout: Option<Duration>,
+        goal: ReadGoal,
+    ) -> io::Result<Option<InternalEvent>> {
         if let Some(event) = self.parser.next() {
             return Ok(Some(event));
         }
         let timeout = PollTimeout::new(timeout);
 
         loop {
+            if goal.boundary_reached(self) {
+                return Ok(None);
+            }
             // Finish the previous readiness batch before returning to a readable TTY. A wake
             // behind a cursor reply must still interrupt a filtered, otherwise unbounded poll.
             let resuming_batch = !self.pending_events.is_empty();
@@ -123,23 +135,16 @@ impl EventSource for UnixInternalEventSource {
                         }
                         loop {
                             match self.tty_fd.read(&mut self.tty_buffer) {
-                                Ok(read_count) => {
-                                    if read_count > 0 {
-                                        self.parser
-                                            .buffer_external_input(&self.tty_buffer[..read_count]);
-                                    }
+                                Ok(0) => break,
+                                Ok(read_count) => self
+                                    .parser
+                                    .buffer_external_input(&self.tty_buffer[..read_count]),
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                    continue;
                                 }
-                                Err(e) => {
-                                    // No more data to read at the moment. We will receive another event
-                                    if e.kind() == io::ErrorKind::WouldBlock {
-                                        break;
-                                    }
-                                    // once more data is available to read.
-                                    else if e.kind() == io::ErrorKind::Interrupted {
-                                        continue;
-                                    }
-                                }
-                            };
+                                Err(error) => return Err(error),
+                            }
 
                             let unread_bytes = super::unread_bytes(&self.tty_fd)?;
                             let event = self.parser.next();
@@ -228,6 +233,16 @@ impl EventSource for UnixInternalEventSource {
     }
 
     #[cfg(feature = "event-stream")]
+    fn expect_color_replies(&mut self) {
+        self.parser.color_queries.begin();
+    }
+
+    #[cfg(feature = "event-stream")]
+    fn finish_color_handoff(&mut self) {
+        self.parser.finish_color_handoff();
+    }
+
+    #[cfg(feature = "event-stream")]
     fn can_query(&self) -> bool {
         self.parser.buffer.is_empty()
             && self.parser.discarded_sequence.is_none()
@@ -262,6 +277,8 @@ struct Parser {
     internal_events: VecDeque<InternalEvent>,
     pending_escape_deadline: Option<Instant>,
     replayed_color_prefix: bool,
+    #[cfg(feature = "event-stream")]
+    color_queries: pending_escape::ColorQueries,
     startup_colors: pending_escape::StartupColors,
     discarded_sequence: Option<DiscardedSequence>,
 }
@@ -288,6 +305,8 @@ impl Default for Parser {
             internal_events: VecDeque::with_capacity(128),
             pending_escape_deadline: None,
             replayed_color_prefix: false,
+            #[cfg(feature = "event-stream")]
+            color_queries: pending_escape::ColorQueries::default(),
             startup_colors: pending_escape::StartupColors::default(),
             discarded_sequence: None,
         }
@@ -323,7 +342,8 @@ impl Parser {
         if !self.buffer.starts_with(SGR_MOUSE) {
             self.buffer.clear();
         }
-        self.internal_events.clear();
+        self.internal_events
+            .retain(crate::event::read::is_cell_size_report);
         self.clear_pending_escape();
         match self.discarded_sequence {
             Some(DiscardedSequence::PasteStart(_) | DiscardedSequence::PasteBody(_)) => {
@@ -444,6 +464,10 @@ impl Parser {
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
+                    #[cfg(feature = "event-stream")]
+                    if matches!(ie, InternalEvent::ColorSchemeReporting(_)) {
+                        self.color_queries.finish();
+                    }
                     if let InternalEvent::OscColor { slot, .. } = &ie {
                         self.startup_colors.finish(*slot);
                     }
@@ -990,6 +1014,21 @@ mod tests {
     }
 
     #[test]
+    fn discard_keeps_decoded_cell_report_but_removes_keys() {
+        let (mut source, _writer) = source_with_input();
+        source.parser.advance(b"y\x1b[6;20;10tn", false);
+        assert_eq!(
+            source.discard_buffered_input(),
+            InputDiscardStatus::Complete
+        );
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(InternalEvent::Event(Event::CellSize(10, 20)))
+        );
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+    }
+
+    #[test]
     fn expired_buffered_escape_remains_usable_without_a_continuation() {
         let (mut source, _writer) = source_with_input();
         source.parser.buffer_external_input(b"\x1b");
@@ -1062,35 +1101,24 @@ mod tests {
             InputDiscardStatus::BracketedPasteInProgress
         );
 
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let producer = std::thread::spawn(move || {
-            let chunk = [b'y'; super::TTY_BUFFER_SIZE];
-            for index in 0..65_536 {
-                if writer.write_all(&chunk).is_err() {
-                    break;
-                }
-                if index == 0 {
-                    ready_tx.send(()).unwrap();
-                }
-            }
-        });
-        ready_rx.recv().unwrap();
-
+        // Keep the socket readable across two expired polls without racing a writer.
+        let paste = [b'y'; super::TTY_BUFFER_SIZE * 3];
+        writer.write_all(&paste).unwrap();
+        let mut remaining = paste.len() as u64;
         for _ in 0..2 {
-            assert_eq!(
-                source.try_read(Some(Duration::from_millis(10))).unwrap(),
-                None
-            );
+            assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
             assert!(source.pending_events.contains(&super::TTY_TOKEN));
             assert_eq!(
                 source.discard_buffered_input(),
                 InputDiscardStatus::BracketedPasteInProgress
             );
-            let fd = unsafe { rustix::fd::BorrowedFd::borrow_raw(source.tty_fd.raw_fd()) };
-            assert!(rustix::io::ioctl_fionread(fd).unwrap() > 0);
+            let unread = super::super::unread_bytes(&source.tty_fd).unwrap();
+            assert!(unread > 0 && unread < remaining);
+            remaining = unread;
         }
-
-        drop(source);
-        producer.join().unwrap();
     }
 }
+
+#[cfg(all(test, feature = "event-stream"))]
+#[path = "mio_readiness_tests.rs"]
+mod readiness_tests;
