@@ -140,6 +140,8 @@ impl Parser {
     #[cfg(feature = "event-stream")]
     pub(super) fn finish_color_handoff(&mut self) {
         self.color_queries = ColorQueries::default();
+        // An ordered handoff marker also follows any outstanding startup replies.
+        self.startup_colors = StartupColors::default();
         // A key can follow the marker in the same read. Remove its query
         // extension without extending any existing key or OSC deadline.
         let previous = self.pending_escape_deadline;

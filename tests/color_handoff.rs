@@ -72,6 +72,15 @@ fn handoff_child() {
     let case = std::env::var("CROSSTERM_HANDOFF_TEST").unwrap();
     crossterm::terminal::enable_raw_mode().unwrap();
     if case.starts_with("query-") {
+        event::buffer_input_with_pending_color_replies(
+            b"",
+            event::PendingColorReplies {
+                foreground: true,
+                background: true,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
         let stream = crossterm::event::TerminalEventStream::default();
         assert!(stream.prepare_color_query());
         drop(stream);
