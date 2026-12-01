@@ -199,14 +199,17 @@ fn escape_and_surrogate_boundaries_are_preserved() {
         Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
     );
     // Carry UTF-16 halves inside Win32 reports so the console host cannot normalize them.
-    inject_text(&input, "\x1b[0;0;55357;1;0;1_");
-    assert!(!event::prepare_windows_input_handoff(Duration::from_millis(40)).unwrap());
-    inject_text(&input, "\x1b[0;0;56898;1;0;1_");
-    assert!(event::prepare_windows_input_handoff(Duration::from_millis(250)).unwrap());
-    assert_eq!(
-        read_event(),
-        Event::Key(KeyEvent::new(KeyCode::Char('🙂'), KeyModifiers::NONE))
-    );
+    // VK=0 exercises the VT decoder; VK_PACKET exercises the native surrogate buffer.
+    for vk in [0, 231] {
+        inject_text(&input, &format!("\x1b[{vk};0;55357;1;0;1_"));
+        assert!(!event::prepare_windows_input_handoff(Duration::from_millis(40)).unwrap());
+        inject_text(&input, &format!("\x1b[{vk};0;56898;1;0;1_"));
+        assert!(event::prepare_windows_input_handoff(Duration::from_millis(250)).unwrap());
+        assert_eq!(
+            read_event(),
+            Event::Key(KeyEvent::new(KeyCode::Char('🙂'), KeyModifiers::NONE))
+        );
+    }
 }
 
 #[test]
