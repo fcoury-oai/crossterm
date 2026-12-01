@@ -395,6 +395,27 @@ mod tests {
 
     #[cfg(feature = "event-stream")]
     #[test]
+    fn live_color_query_preserves_typing_and_interrupts_after_escape() {
+        let mut parser = Parser::default();
+        parser.color_queries.begin();
+        parser.buffer_external_input(b"\x1b");
+        parser.pending_escape_deadline = Some(Instant::now());
+        assert_eq!(parser.finish_pending_escape(), None);
+        parser.buffer_external_input(b"Open");
+        assert_eq!(parser.next(), parse_event(b"\x1b", false).unwrap());
+        for byte in b"Open" {
+            assert_eq!(parser.next(), parse_event(&[*byte], false).unwrap());
+        }
+        for (byte, c) in [(3, 'c'), (4, 'd')] {
+            parser.buffer_external_input(&[0x1b, byte]);
+            assert_eq!(parser.next(), parse_event(b"\x1b", false).unwrap());
+            assert_eq!(parser.next(), Some(key(c, KeyModifiers::CONTROL)));
+        }
+        assert_eq!(parser.next(), None);
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
     fn outstanding_color_query_protects_the_selector_until_its_status_reply() {
         let (mut reader, mut writer) = super::super::tests::source_with_input();
         reader.expect_color_replies();
