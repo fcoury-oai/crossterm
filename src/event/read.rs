@@ -38,15 +38,16 @@ impl Default for InternalEventReader {
 
 impl InternalEventReader {
     #[cfg(unix)]
-    pub(crate) fn expect_startup_color_replies(
+    pub(crate) fn buffer_input_with_pending_color_replies(
         &mut self,
+        input: &[u8],
         pending: super::PendingColorReplies,
         timeout: Duration,
     ) -> io::Result<()> {
         self.source
             .as_mut()
             .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?
-            .expect_startup_color_replies(pending, timeout);
+            .buffer_input_with_pending_color_replies(input, pending, timeout, &mut self.events);
         Ok(())
     }
 
@@ -70,6 +71,18 @@ impl InternalEventReader {
         self.events.clear();
         self.skipped_events.clear();
         Ok(status)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn discard_buffered_input_after_poll(&mut self) -> io::Result<InputDiscardStatus> {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.has_pending_escape())
+        {
+            return Ok(InputDiscardStatus::ControlSequenceInProgress);
+        }
+        self.discard_buffered_input()
     }
 
     #[cfg(all(feature = "event-stream", unix))]

@@ -282,8 +282,11 @@ pub fn buffer_input_with_pending_color_replies(
 ) -> std::io::Result<()> {
     let start = std::time::Instant::now();
     let mut reader = internal::lock_event_reader();
-    reader.expect_startup_color_replies(pending, timeout.saturating_sub(start.elapsed()))?;
-    reader.buffer_input(input)
+    reader.buffer_input_with_pending_color_replies(
+        input,
+        pending,
+        timeout.saturating_sub(start.elapsed()),
+    )
 }
 
 /// Whether discarding buffered input encountered an incomplete control sequence.
@@ -311,6 +314,18 @@ pub enum InputDiscardStatus {
 #[cfg(unix)]
 pub fn discard_buffered_input() -> std::io::Result<InputDiscardStatus> {
     internal::lock_event_reader().discard_buffered_input()
+}
+
+/// Discard input after polling and draining decoded events at a screen transition.
+///
+/// While an ambiguous Escape can still resolve as a key, return
+/// [`InputDiscardStatus::ControlSequenceInProgress`] without discarding input.
+/// Continue draining events with [`poll`] and [`read`] before retrying. Otherwise
+/// this has the same semantics as [`discard_buffered_input`]. Use that function
+/// directly when incomplete input must be quarantined immediately.
+#[cfg(unix)]
+pub fn discard_buffered_input_after_poll() -> std::io::Result<InputDiscardStatus> {
+    internal::lock_event_reader().discard_buffered_input_after_poll()
 }
 
 /// Attempts to read a single [`Event`] without blocking the thread.

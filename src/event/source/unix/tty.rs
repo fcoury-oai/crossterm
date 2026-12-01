@@ -227,6 +227,26 @@ impl EventSource for UnixInternalEventSource {
         self.parser.startup_colors = pending_escape::StartupColors::new(pending, timeout);
     }
 
+    fn buffer_input_with_pending_color_replies(
+        &mut self,
+        input: &[u8],
+        pending: crate::event::PendingColorReplies,
+        timeout: Duration,
+        events: &mut VecDeque<InternalEvent>,
+    ) {
+        self.expect_startup_color_replies(pending, timeout);
+        self.parser.buffer_startup_input(input);
+        events.extend(
+            self.parser
+                .by_ref()
+                .filter(|event| matches!(event, InternalEvent::Event(_))),
+        );
+    }
+
+    fn has_pending_escape(&self) -> bool {
+        self.parser.has_pending_escape_key()
+    }
+
     fn buffer_input(&mut self, input: &[u8], events: &mut VecDeque<InternalEvent>) {
         self.parser.buffer_replayed_input(input);
         events.extend(

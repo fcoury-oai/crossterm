@@ -49,6 +49,12 @@ impl StartupColors {
 }
 
 impl Parser {
+    pub(super) fn buffer_startup_input(&mut self, buffer: &[u8]) {
+        self.replayed_color_prefix = false;
+        self.advance(buffer, true);
+        self.arm_escape_timeout();
+    }
+
     pub(super) fn buffer_replayed_input(&mut self, buffer: &[u8]) {
         self.advance(buffer, true);
         self.replayed_color_prefix = is_color_prefix(&self.buffer);
@@ -102,6 +108,10 @@ impl Parser {
             self.buffer.clear();
             self.buffer.push(0x1b);
         }
+    }
+
+    pub(super) fn has_pending_escape_key(&self) -> bool {
+        self.pending_escape_deadline.is_some() && !self.has_osc_selector()
     }
 
     pub(super) fn pending_escape_expired(&self) -> bool {
@@ -355,6 +365,32 @@ mod startup_color_tests {
     use super::*;
     use crate::event::{PendingColorReplies, source::EventSource};
     use std::io::Write;
+
+    #[test]
+    fn explicit_replay_respects_empty_and_expired_budgets() {
+        for pending in [
+            PendingColorReplies::default(),
+            PendingColorReplies {
+                foreground: false,
+                background: true,
+            },
+        ] {
+            let (mut reader, _writer) = super::super::tests::source_with_input();
+            reader.buffer_input_with_pending_color_replies(
+                b"\x1b]",
+                pending,
+                Duration::ZERO,
+                &mut Default::default(),
+            );
+            assert_eq!(
+                reader.try_read(Some(Duration::from_millis(100))).unwrap(),
+                Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                    KeyCode::Char(']'),
+                    KeyModifiers::ALT
+                ))))
+            );
+        }
+    }
 
     #[test]
     fn entirely_late_color_reply_survives_active_reads_after_a_key() {
