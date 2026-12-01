@@ -41,11 +41,27 @@ fn console(test: &str) -> Option<File> {
 }
 
 fn read_event() -> Event {
-    assert!(
-        event::poll(Duration::from_secs(1)).unwrap(),
-        "missing expected event"
-    );
-    event::read().unwrap()
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero() && event::poll(left).unwrap(),
+            "missing expected event"
+        );
+        match event::read().unwrap() {
+            Event::FocusGained | Event::FocusLost | Event::Resize(_, _) => continue,
+            event => return event,
+        }
+    }
+}
+
+fn buffer_without_key() {
+    while event::poll(Duration::ZERO).unwrap() {
+        assert!(matches!(
+            event::read().unwrap(),
+            Event::FocusGained | Event::FocusLost | Event::Resize(_, _)
+        ));
+    }
 }
 
 fn inject(input: &File, units: &[u16]) {
@@ -133,6 +149,7 @@ fn assert_paste() {
 }
 
 #[test]
+#[serial_test::serial]
 fn delayed_paste_stays_with_original_reader() {
     let Some(input) = console("delayed_paste_stays_with_original_reader") else {
         return;
@@ -155,6 +172,7 @@ fn delayed_paste_stays_with_original_reader() {
 }
 
 #[test]
+#[serial_test::serial]
 fn timeout_retains_paste_for_retry() {
     let Some(input) = console("timeout_retains_paste_for_retry") else {
         return;
@@ -168,6 +186,7 @@ fn timeout_retains_paste_for_retry() {
 }
 
 #[test]
+#[serial_test::serial]
 fn escape_and_surrogate_boundaries_are_preserved() {
     let Some(input) = console("escape_and_surrogate_boundaries_are_preserved") else {
         return;
@@ -190,13 +209,14 @@ fn escape_and_surrogate_boundaries_are_preserved() {
 }
 
 #[test]
+#[serial_test::serial]
 fn queued_escape_continuation_precedes_expiry() {
     let Some(input) = console("queued_escape_continuation_precedes_expiry") else {
         return;
     };
     prepare(&input);
     inject_text(&input, "\x1b");
-    assert!(!event::poll(Duration::ZERO).unwrap());
+    buffer_without_key();
     std::thread::sleep(Duration::from_millis(40));
     inject_text(&input, "[200~kept\x1b[201~x");
     assert!(event::prepare_windows_input_handoff(Duration::from_millis(250)).unwrap());
