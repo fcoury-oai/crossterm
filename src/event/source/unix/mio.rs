@@ -123,23 +123,16 @@ impl EventSource for UnixInternalEventSource {
                         }
                         loop {
                             match self.tty_fd.read(&mut self.tty_buffer) {
-                                Ok(read_count) => {
-                                    if read_count > 0 {
-                                        self.parser
-                                            .buffer_external_input(&self.tty_buffer[..read_count]);
-                                    }
+                                Ok(0) => break,
+                                Ok(read_count) => self
+                                    .parser
+                                    .buffer_external_input(&self.tty_buffer[..read_count]),
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                    continue;
                                 }
-                                Err(e) => {
-                                    // No more data to read at the moment. We will receive another event
-                                    if e.kind() == io::ErrorKind::WouldBlock {
-                                        break;
-                                    }
-                                    // once more data is available to read.
-                                    else if e.kind() == io::ErrorKind::Interrupted {
-                                        continue;
-                                    }
-                                }
-                            };
+                                Err(error) => return Err(error),
+                            }
 
                             let unread_bytes = super::unread_bytes(&self.tty_fd)?;
                             let event = self.parser.next();
@@ -323,7 +316,8 @@ impl Parser {
         if !self.buffer.starts_with(SGR_MOUSE) {
             self.buffer.clear();
         }
-        self.internal_events.clear();
+        self.internal_events
+            .retain(crate::event::read::is_cell_size_report);
         self.clear_pending_escape();
         match self.discarded_sequence {
             Some(DiscardedSequence::PasteStart(_) | DiscardedSequence::PasteBody(_)) => {
@@ -990,6 +984,21 @@ mod tests {
     }
 
     #[test]
+    fn discard_keeps_decoded_cell_report_but_removes_keys() {
+        let (mut source, _writer) = source_with_input();
+        source.parser.advance(b"y\x1b[6;20;10tn", false);
+        assert_eq!(
+            source.discard_buffered_input(),
+            InputDiscardStatus::Complete
+        );
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(InternalEvent::Event(Event::CellSize(10, 20)))
+        );
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+    }
+
+    #[test]
     fn expired_buffered_escape_remains_usable_without_a_continuation() {
         let (mut source, _writer) = source_with_input();
         source.parser.buffer_external_input(b"\x1b");
@@ -1094,3 +1103,7 @@ mod tests {
         producer.join().unwrap();
     }
 }
+
+#[cfg(all(test, feature = "event-stream"))]
+#[path = "mio_readiness_tests.rs"]
+mod readiness_tests;
