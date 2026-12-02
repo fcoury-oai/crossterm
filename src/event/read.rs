@@ -132,6 +132,15 @@ impl InternalEventReader {
     }
 
     #[cfg(all(feature = "event-stream", unix))]
+    pub(crate) fn prepare_cell_size_query(&mut self) -> bool {
+        !self.events.iter().any(is_cell_size_report)
+            && self
+                .source
+                .as_mut()
+                .is_some_and(|source| source.prepare_cell_size_query())
+    }
+
+    #[cfg(all(feature = "event-stream", unix))]
     pub(crate) fn prepare_color_query(&mut self) -> bool {
         if !self.can_query() {
             return false;
@@ -833,6 +842,11 @@ mod tests {
         #[cfg(all(feature = "event-stream", unix))]
         fn can_query(&self) -> bool {
             self.events.is_empty()
+        }
+
+        #[cfg(all(feature = "event-stream", unix))]
+        fn prepare_cell_size_query(&mut self) -> bool {
+            self.can_query()
         }
 
         #[cfg(all(feature = "event-stream", unix))]
