@@ -545,7 +545,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn startup_handoff_keeps_skipped_events_and_refuses_a_busy_reader() {
+    fn startup_handoff_checks_both_reader_queues_and_lock_contention() {
         let key = InternalEvent::Event(Event::Key(crate::event::KeyCode::Char('x').into()));
         let mut reader = InternalEventReader {
             events: VecDeque::new(),
@@ -553,7 +553,9 @@ mod tests {
             skipped_events: vec![key.clone()],
         };
         assert!(!reader.try_prepare_windows_startup_handoff().unwrap());
-        assert_eq!(reader.skipped_events.pop(), Some(key));
+        reader.events.extend(reader.skipped_events.drain(..));
+        assert!(!reader.try_prepare_windows_startup_handoff().unwrap());
+        assert_eq!(reader.events.pop_front(), Some(key));
         assert!(reader.try_prepare_windows_startup_handoff().unwrap());
 
         let _guard = crate::event::internal::lock_event_reader();
