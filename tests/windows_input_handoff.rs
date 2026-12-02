@@ -68,8 +68,10 @@ fn inject(input: &File, units: &[u16]) {
     let records: Vec<_> = units
         .iter()
         .map(|&unit| {
-            let mut record = INPUT_RECORD::default();
-            record.EventType = KEY_EVENT;
+            let mut record = INPUT_RECORD {
+                EventType: KEY_EVENT,
+                ..INPUT_RECORD::default()
+            };
             // SAFETY: this is a KEY_EVENT record, and its union storage is initialized.
             unsafe {
                 let key = record.Event.KeyEvent_mut();
