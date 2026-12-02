@@ -171,7 +171,9 @@ impl InternalEventReader {
             .source
             .as_mut()
             .ok_or_else(|| io::Error::other("Failed to initialize input reader"))?;
-        while !source.can_query() {
+        // read_until returns already-decoded events before checking the
+        // boundary. Even a clean parser can hold keys from the marker's read.
+        loop {
             if timeout.elapsed() {
                 return Ok(false);
             }
