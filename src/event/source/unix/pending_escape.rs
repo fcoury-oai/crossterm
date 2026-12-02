@@ -15,7 +15,6 @@ const ESCAPE_TIMEOUT: Duration = Duration::from_millis(20);
 // Match the foreground/background color query budget after the OSC header.
 const OSC_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const REGISTER_ITEM: &[u8] = b"\x1b[?1;";
-const REGISTER_COUNT: &[u8] = b"\x1b[?1;0;";
 const MAX_REGISTER_DIGITS: usize = 10;
 
 #[derive(Debug, Default)]
@@ -160,8 +159,9 @@ impl Parser {
         if self.startup_registers.deadline.is_none() {
             return false;
         }
+        let params = self.buffer.strip_prefix(REGISTER_ITEM);
         let complete = byte == b'S'
-            && match self.buffer.strip_prefix(REGISTER_ITEM) {
+            && match params {
                 Some([b'1'..=b'3']) => true,
                 Some([b'0'..=b'3', b';', value @ ..]) => {
                     !value.is_empty()
@@ -170,13 +170,15 @@ impl Parser {
                 }
                 _ => false,
             };
-        let interrupted = self
-            .buffer
-            .strip_prefix(REGISTER_COUNT)
-            .is_some_and(|value| {
+        let interrupted = match params {
+            // A DA1 or mode report can share the prefix up to the status.
+            Some(b"0") => !matches!(byte, b';' | b'c' | b'$' | b'0'..=b'9'),
+            Some([b'0', b';', value @ ..]) => {
                 value.iter().all(u8::is_ascii_digit)
                     && (!byte.is_ascii_digit() || value.len() >= MAX_REGISTER_DIGITS)
-            });
+            }
+            _ => false,
+        };
         if complete || interrupted {
             self.startup_registers = StartupColorRegisters::default();
             self.clear_pending_escape();
@@ -789,7 +791,7 @@ mod startup_color_tests {
 
     #[test]
     fn truncated_register_reply_preserves_every_typed_key() {
-        for prefix in [b"\x1b[?1;0;".as_slice(), b"\x1b[?1;0;409"] {
+        for prefix in [b"\x1b[?1;0".as_slice(), b"\x1b[?1;0;", b"\x1b[?1;0;409"] {
             let mut parser = Parser::default();
             parser.expect_startup_color_registers(Some(Duration::from_secs(2)));
             parser.buffer_startup_input(prefix);
@@ -800,6 +802,16 @@ mod startup_color_tests {
                 .collect();
             assert_eq!(parser.collect::<Vec<_>>(), expected);
         }
+    }
+
+    #[test]
+    fn primary_device_attributes_can_share_the_register_prefix() {
+        let mut parser = Parser::default();
+        parser.expect_startup_color_registers(Some(Duration::from_secs(2)));
+        parser.buffer_startup_input(b"\x1b[?1;0");
+        parser.buffer_external_input(b"c");
+        assert_eq!(parser.next(), parse_event(b"\x1b[?1;0c", false).unwrap());
+        assert!(parser.startup_registers.deadline.is_some());
     }
 
     #[test]
