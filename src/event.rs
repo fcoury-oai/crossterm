@@ -324,8 +324,9 @@ pub struct PendingColorReplies {
 ///
 /// When the probe hands off an open bracketed paste, the reader checks for a
 /// color reply that started in the replayed bytes and finishes within the
-/// remaining budget. It removes a valid RGB or RGBA reply for an outstanding
-/// slot from the paste and retires that slot.
+/// remaining budget. A valid RGB or RGBA reply for an outstanding slot is
+/// removed from the paste and retires that slot. The other outstanding slot
+/// may follow immediately in the same paste.
 ///
 /// While a reply is outstanding, an ambiguous Escape or Alt+] may wait until the
 /// budget expires. Once the reader observes the normal keyboard timeout, it delivers

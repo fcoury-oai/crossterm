@@ -5,6 +5,8 @@
 //! selector can still claim a key held for a startup or live reply.
 //! Completed replies (including unsupported ones) still take the normal path.
 
+#[cfg(feature = "bracketed-paste")]
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::event::{Event, InternalEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -64,8 +66,32 @@ pub(super) struct StartupColors {
 #[cfg(feature = "bracketed-paste")]
 #[derive(Debug)]
 pub(super) enum StartupPaste {
-    AwaitingReply { boundary: usize },
-    ReceivedReply(std::ops::Range<usize>),
+    Replayed(Range<usize>),
+    ReceivedReply(Range<usize>),
+}
+
+#[cfg(feature = "bracketed-paste")]
+impl StartupPaste {
+    /// Locate a frame that began in the replayed bytes, or a second frame
+    /// immediately after the first. Keep the search bounded in large pastes.
+    fn candidate<'a>(&self, input: &'a [u8]) -> Option<(usize, &'a [u8])> {
+        const MAX_REPLY_BYTES: usize = 1024;
+        let content = input
+            .strip_suffix(b"\x07")
+            .or_else(|| input.strip_suffix(b"\x1b\\"))?;
+        let oldest = input.len().saturating_sub(MAX_REPLY_BYTES);
+        let (first, start) = match self {
+            Self::Replayed(replayed) => {
+                let from = oldest.max(replayed.start);
+                let prefix = content.get(from..replayed.end.min(content.len()))?;
+                let start = from + prefix.iter().rposition(|&byte| byte == b'\x1b')?;
+                (start, start)
+            }
+            Self::ReceivedReply(frame) if frame.end >= oldest => (frame.start, frame.end),
+            Self::ReceivedReply(_) => return None,
+        };
+        Some((first, content.get(start..)?))
+    }
 }
 
 impl StartupColors {
@@ -93,20 +119,16 @@ impl StartupColors {
     }
 
     #[cfg(feature = "bracketed-paste")]
-    fn split_reply(&self, content: &[u8], boundary: usize) -> Option<(usize, u8)> {
-        let start = content.iter().rposition(|&byte| byte == b'\x1b')?;
-        if start >= boundary {
-            return None;
-        }
-        let reply = &content[start..];
-        let (slot, payload) = if let Some(payload) = reply.strip_prefix(b"\x1b]10;") {
-            (10, payload)
-        } else {
-            (11, reply.strip_prefix(b"\x1b]11;")?)
+    fn pending_rgb_slot(&self, reply: &[u8]) -> Option<u8> {
+        let (header, payload) = reply.split_at_checked(5)?;
+        let slot = match header {
+            b"\x1b]10;" => 10,
+            b"\x1b]11;" => 11,
+            _ => return None,
         };
-        self.prefix_deadline(&reply[..5])?;
+        self.prefix_deadline(header)?;
         crate::style::Color::from_osc_rgb(std::str::from_utf8(payload).ok()?)?;
-        Some((start, slot))
+        Some(slot)
     }
 }
 
@@ -115,13 +137,15 @@ impl Parser {
         self.replayed_color_prefix = false;
         self.advance(buffer, true);
         #[cfg(feature = "bracketed-paste")]
-        if self.buffer.starts_with(super::BRACKETED_PASTE_START)
+        if !buffer.is_empty()
+            && self.buffer.starts_with(super::BRACKETED_PASTE_START)
             && self.startup_colors.prefix_deadline(b"\x1b").is_some()
             && !matches!(self.startup_paste, Some(StartupPaste::ReceivedReply(_)))
         {
-            self.startup_paste = Some(StartupPaste::AwaitingReply {
-                boundary: self.buffer.len(),
-            });
+            let end = self.buffer.len();
+            self.startup_paste = Some(StartupPaste::Replayed(
+                end.saturating_sub(buffer.len())..end,
+            ));
         }
         self.arm_escape_timeout();
     }
@@ -141,23 +165,13 @@ impl Parser {
             return;
         }
 
-        let StartupPaste::AwaitingReply { boundary } = paste else {
+        let Some((start, reply)) = paste.candidate(&self.buffer) else {
             return;
         };
-        let content = self
-            .buffer
-            .strip_suffix(b"\x07")
-            .or_else(|| self.buffer.strip_suffix(b"\x1b\\"));
-        let Some(content) = content else {
-            return;
-        };
-
-        // Only the first terminator after the handoff can end a split reply.
-        let reply = self.startup_colors.split_reply(content, *boundary);
-        self.startup_paste = reply.map(|(start, slot)| {
+        if let Some(slot) = self.startup_colors.pending_rgb_slot(reply) {
             self.startup_colors.finish(slot);
-            StartupPaste::ReceivedReply(start..self.buffer.len())
-        });
+            self.startup_paste = Some(StartupPaste::ReceivedReply(start..self.buffer.len()));
+        }
     }
 
     pub(super) fn buffer_replayed_input(&mut self, buffer: &[u8]) {
