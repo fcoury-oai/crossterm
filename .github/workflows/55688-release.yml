@@ -1,5 +1,6 @@
 name: Released Windows Codex Ctrl+C and Ctrl+D
 on:
+  workflow_dispatch:
   push:
     branches: ['codex/55688-native-lab']
     paths: ['.github/workflows/55688-release.yml', 'lab/release.py']
