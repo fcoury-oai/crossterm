@@ -188,6 +188,25 @@ fn removing_a_reply_never_creates_an_early_paste_delimiter() {
 }
 
 #[test]
+fn a_reply_can_finish_while_the_rest_of_the_paste_is_discarded() {
+    let (mut source, mut writer) = super::super::tests::source_with_input();
+    source.buffer_input_with_pending_color_replies(
+        b"\x1b[200~left\x1b]11;rgb:",
+        BACKGROUND,
+        OSC_REPLY_TIMEOUT,
+        &mut Default::default(),
+    );
+    source.discard_buffered_input();
+    source.parser.buffer_external_input(b"a/b");
+    source.discard_buffered_input();
+    writer.write_all(b"/c\x07ignored\r\x1b[201~\x1b").unwrap();
+    assert_eq!(
+        source.try_read(Some(Duration::from_millis(250))).unwrap(),
+        Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))
+    );
+}
+
+#[test]
 fn discarding_an_open_paste_forgets_its_reply_range() {
     let mut parser = replay(b"\x1b[200~\x1b]11;rgb:", BOTH);
     parser.buffer_external_input(b"a/b/c\x07");
