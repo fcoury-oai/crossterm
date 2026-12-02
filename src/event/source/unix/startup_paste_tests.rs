@@ -207,6 +207,18 @@ fn a_reply_can_finish_while_the_rest_of_the_paste_is_discarded() {
 }
 
 #[test]
+fn a_new_probe_can_track_a_reply_in_an_already_discarded_paste() {
+    let mut parser = Parser::default();
+    parser.buffer_external_input(b"\x1b[200~old");
+    parser.discard_buffered_input();
+    parser.startup_colors = StartupColors::new(BACKGROUND, OSC_REPLY_TIMEOUT);
+    parser.buffer_startup_input(b"ignored\x1b]11;rgb:");
+    parser.buffer_external_input(b"a/b/c\x07ignored\x1b[201~");
+    assert!(!parser.startup_colors.pending.background);
+    assert_eq!(parser.next(), None);
+}
+
+#[test]
 fn discarding_an_open_paste_forgets_its_reply_range() {
     let mut parser = replay(b"\x1b[200~\x1b]11;rgb:", BOTH);
     parser.buffer_external_input(b"a/b/c\x07");

@@ -165,6 +165,11 @@ impl Parser {
         #[cfg(feature = "bracketed-paste")]
         if let Some(paste) = self.buffer.strip_prefix(super::BRACKETED_PASTE_START) {
             self.startup_colors.watch_paste(paste, buffer.len());
+        } else if matches!(
+            self.discarded_sequence,
+            Some(super::DiscardedSequence::PasteBody(_))
+        ) {
+            self.startup_colors.watch_paste(buffer, buffer.len());
         }
         self.arm_escape_timeout();
     }
