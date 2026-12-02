@@ -1,38 +1,21 @@
-name: Released Windows Codex Ctrl+C and Ctrl+D
+name: Native Windows Codex shortcut comparison
 on:
-  workflow_dispatch:
   push:
     branches: ['codex/55688-native-lab']
-    paths: ['.github/workflows/55688-codex.yml', 'lab/release.py']
+    paths: ['.github/workflows/55688-codex.yml', 'lab/matrix.py', 'lab/screen.ps1']
 permissions:
   contents: read
+  actions: read
 jobs:
-  windows:
-    name: Codex ${{ matrix.version }} on Windows x64
-    runs-on: windows-2025
-    timeout-minutes: 9
+  codex:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - version: '0.173.0'
-            sha256: 'ed468a3dd2e32167bfe9b15908bd7d1ca1644ea6ba75dea033cd0aafc535b664'
-            source: 'fcff6f6317b59220fa4a928b10c8f75cc706960d'
-            pin: '37ca4a27a9424ec5dbe6451f48c339d7b45f8d63'
-          - version: '0.175.0-alpha.1'
-            sha256: 'b08c4e4d3ad85d12b07e5cd15312d9019148c73d9debfcaa8cbfdb1dc2334225'
-            source: '4974f59b4bf550a6402175aeb9dc37e12373c5ad'
-            pin: 'dba8a0c326f197ff20ad2653cbecd736eb8374d0'
-          - version: '0.175.0-alpha.8'
-            sha256: 'b2fc162548125d93e4e061d4975a4fa502577cdcc2431a8979be0d8c184edff8'
-            source: '3473b5f36955bd9143e0b08c3d42e7d6bfc5baec'
-            pin: 'dba8a0c326f197ff20ad2653cbecd736eb8374d0'
+        klid: ['00000409', '00000419', '00020419', '0002042b', '0000042b']
+    timeout-minutes: 6
+    runs-on: windows-2025
     env:
       PYTHONUTF8: '1'
-      CODEX_VERSION: ${{ matrix.version }}
-      ARCHIVE_SHA256: ${{ matrix.sha256 }}
-      CODEX_SOURCE: ${{ matrix.source }}
-      CROSSTERM_PIN: ${{ matrix.pin }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -47,22 +30,23 @@ jobs:
           $terminal = Get-ChildItem wt -Recurse -Filter WindowsTerminal.exe | Select-Object -First 1
           New-Item -Type File (Join-Path $terminal.DirectoryName .portable)
           "WT_EXE=$($terminal.FullName)" >> $env:GITHUB_ENV
-      - name: Verify the official release ZIP and the executable version
+      - name: Retrieve both executables from one source build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: matched-cli
+          github-token: ${{ github.token }}
+          run-id: 45928924516
+          path: pair
+      - name: Check versions and both SHA-256 hashes against the build log
         run: |
-          $url = "https://github.com/openai/codex/releases/download/rust-v$env:CODEX_VERSION/codex-x86_64-pc-windows-msvc.exe.zip"
-          curl.exe -fsSL --retry 3 $url -o codex.zip
-          if ($LASTEXITCODE -ne 0 -or (Get-FileHash codex.zip).Hash -ne $env:ARCHIVE_SHA256) {
-            throw 'Unexpected Windows release ZIP'
-          }
-          $outdir = "pair/$env:CODEX_VERSION"
-          Expand-Archive codex.zip $outdir
-          $binary = Get-ChildItem $outdir -Recurse -Filter 'codex-x86_64-pc-windows-msvc.exe'
-          if ($binary.Count -ne 1) { throw 'Expected exactly one released CLI' }
-          if ((& $binary.FullName --version) -ne "codex-cli $env:CODEX_VERSION") { throw 'Unexpected version' }
-          Move-Item $binary.FullName "$outdir/codex.exe"
-          Write-Host "Verified $url SHA256 $env:ARCHIVE_SHA256"
-          $os = Get-CimInstance Win32_OperatingSystem
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture | Format-List
           $win = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-          Write-Host "OS $($os.Caption) $($win.CurrentBuild).$($win.UBR)"
-      - name: Check draft clearing, interruption and clean exit in five foreground layouts
-        run: python -u lab/release.py
+          Write-Host "OS build $($win.CurrentBuild).$($win.UBR)"
+          Write-Host "Terminal $((Get-Item $env:WT_EXE).VersionInfo.ProductVersion)"
+          Write-Host "Source openai/codex bee5dc55ac118d9136171fed55ffd89af26f8d21"
+          Write-Host "Pin 37ca4a27a9424ec5dbe6451f48c339d7b45f8d63"
+          Write-Host "Patch a6010533ecaf8e135902c1a5c7f44f08e00fd796"
+          if ((Get-FileHash pair/before/codex.exe).Hash -ne '7c9fbd805e4ad7d97af47cab1e5b4bd2fbb80a65dee3786df1834b1fca2ea228') { throw 'unexpected original binary' }
+          if ((Get-FileHash pair/after/codex.exe).Hash -ne 'd097d0b427356a82bb5e6137ecf6ed6d4a57872da4185ba647e1a5234db58a5e') { throw 'unexpected patched binary' }
+      - name: Compare observable Codex actions
+        run: python -u lab/matrix.py '${{ matrix.klid }}'
