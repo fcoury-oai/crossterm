@@ -1,8 +1,8 @@
 //! A legacy Alt+] key and an OSC reply both begin with ESC ]. Use the Escape
 //! ambiguity window until a numeric selector and semicolon identify a reply.
 //! Replayed partial OSC 10/11 selectors get the reply budget across the
-//! startup-reader handoff. After the keyboard deadline, only an OSC
-//! selector can still claim a key held for a startup or live reply.
+//! startup-reader handoff. After the keyboard deadline, an outstanding
+//! query can claim its reply prefix while other typing releases the key.
 //! Completed replies (including unsupported ones) still take the normal path.
 
 use std::time::{Duration, Instant};
@@ -53,6 +53,29 @@ impl ColorQueries {
     }
 }
 
+#[cfg(feature = "event-stream")]
+#[derive(Debug, Default)]
+pub(super) struct CellSizeQuery {
+    deadline: Option<Instant>,
+    // Fixed at the first Escape, even if subsequent fragments trickle in.
+    escape_deadline: Option<Instant>,
+}
+
+#[cfg(feature = "event-stream")]
+impl CellSizeQuery {
+    fn start_escape(&mut self) {
+        self.escape_deadline = self
+            .deadline
+            .map(|deadline| deadline.min(Instant::now() + Duration::from_millis(125)));
+    }
+
+    fn prefix_deadline(&self, input: &[u8]) -> Option<Instant> {
+        let matches = b"\x1b[6;".starts_with(input) || input.starts_with(b"\x1b[6;");
+        self.escape_deadline
+            .filter(|end| matches && *end > Instant::now())
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct StartupColors {
     pending: crate::event::PendingColorReplies,
@@ -87,6 +110,20 @@ impl StartupColors {
 }
 
 impl Parser {
+    pub(super) fn queue_decoded_event(&mut self, event: InternalEvent) {
+        match &event {
+            InternalEvent::OscColor { slot, .. } => self.startup_colors.finish(*slot),
+            #[cfg(feature = "event-stream")]
+            InternalEvent::ColorSchemeReporting(_) => self.color_queries.finish(),
+            #[cfg(feature = "event-stream")]
+            InternalEvent::Event(Event::CellSize(_, _)) => {
+                self.cell_query = CellSizeQuery::default()
+            }
+            _ => {}
+        }
+        self.internal_events.push_back(event);
+    }
+
     pub(super) fn buffer_startup_input(&mut self, buffer: &[u8]) {
         self.replayed_color_prefix = false;
         self.advance(buffer, true);
@@ -114,21 +151,29 @@ impl Parser {
     }
 
     fn arm_escape_timeout(&mut self) {
+        #[cfg(feature = "event-stream")]
+        if self.buffer == b"\x1b" && self.startup_colors.held_key.is_none() {
+            self.cell_query.start_escape();
+        }
         let delay = match self.buffer.as_slice() {
             [0x1b, b']', ..] if self.replayed_color_prefix || self.has_osc_selector() => {
                 OSC_REPLY_TIMEOUT
             }
             [0x1b] | [0x1b, b']', ..] => ESCAPE_TIMEOUT,
+            #[cfg(feature = "event-stream")]
+            [0x1b, b'[', ..] if self.startup_colors.held_key.is_some() => ESCAPE_TIMEOUT,
             _ => return,
         };
         self.pending_escape_deadline = Some(Instant::now() + delay);
     }
 
     /// Return the latest deadline for a startup or live query that could match this prefix.
-    fn color_reply_deadline(&self) -> Option<Instant> {
+    fn reply_deadline(&self) -> Option<Instant> {
         let deadline = self.startup_colors.prefix_deadline(&self.buffer);
         #[cfg(feature = "event-stream")]
-        let deadline = deadline.max(self.color_queries.prefix_deadline(&self.buffer));
+        let deadline = deadline
+            .max(self.color_queries.prefix_deadline(&self.buffer))
+            .max(self.cell_query.prefix_deadline(&self.buffer));
         deadline
     }
 
@@ -149,8 +194,43 @@ impl Parser {
         self.pending_escape_deadline = previous.min(self.pending_escape_deadline);
     }
 
-    pub(super) fn interrupt_pending_osc(&mut self, byte: u8) {
+    #[cfg(feature = "event-stream")]
+    pub(super) fn expect_cell_size_reply(&mut self) -> bool {
+        if self
+            .internal_events
+            .iter()
+            .any(crate::event::read::is_cell_size_report)
+        {
+            return false;
+        }
+        self.cell_query.deadline = Some(Instant::now() + Duration::from_secs(2));
+        true
+    }
+
+    #[cfg(feature = "event-stream")]
+    fn continue_cell_prefix(&mut self, byte: u8) -> bool {
+        if self.cell_query.prefix_deadline(&self.buffer).is_none() {
+            return false;
+        }
+        match (self.buffer.as_slice(), byte) {
+            (b"\x1b", b'[') | (b"\x1b[", b'6') | (b"\x1b[6", b';') => true,
+            ([0x1b, b'[', b'6', b';', ..], b'0'..=b'9') => self.buffer.len() < 64,
+            ([0x1b, b'[', b'6', b';', _, ..], b';') => {
+                // The second separator rules out a cursor report or modified
+                // PageDown key. Let the normal parser finish the dimensions.
+                self.startup_colors.held_key = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn interrupt_pending_reply(&mut self, byte: u8) {
         if self.startup_colors.held_key.is_some() {
+            #[cfg(feature = "event-stream")]
+            if self.continue_cell_prefix(byte) {
+                return;
+            }
             // After a keyboard timeout only an OSC selector can continue the
             // prefix. This includes duplicate replies and other OSC commands.
             match (self.buffer.as_slice(), byte) {
@@ -159,9 +239,7 @@ impl Parser {
                 _ => self.resolve_pending_escape(),
             }
         }
-        if self.buffer == b"\x1b"
-            && matches!(byte, 0x03 | 0x04)
-            && self.color_reply_deadline().is_some()
+        if self.buffer == b"\x1b" && matches!(byte, 0x03 | 0x04) && self.reply_deadline().is_some()
         {
             self.resolve_pending_escape();
         }
@@ -235,7 +313,7 @@ impl Parser {
 
     pub(super) fn finish_pending_escape(&mut self) -> Option<InternalEvent> {
         if self.pending_escape_expired() {
-            if let Some(deadline) = self.color_reply_deadline() {
+            if let Some(deadline) = self.reply_deadline() {
                 // The reader observed an idle gap. Remember the key it would
                 // have emitted, even if another fragment arrives before expiry.
                 self.startup_colors.held_key = Some(self.pending_key());

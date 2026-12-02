@@ -280,6 +280,11 @@ impl EventSource for UnixInternalEventSource {
     }
 
     #[cfg(feature = "event-stream")]
+    fn prepare_cell_size_query(&mut self) -> bool {
+        self.can_query() && self.parser.expect_cell_size_reply()
+    }
+
+    #[cfg(feature = "event-stream")]
     fn finish_color_handoff(&mut self) {
         self.parser.finish_color_handoff();
     }
@@ -321,6 +326,8 @@ struct Parser {
     replayed_color_prefix: bool,
     #[cfg(feature = "event-stream")]
     color_queries: pending_escape::ColorQueries,
+    #[cfg(feature = "event-stream")]
+    cell_query: pending_escape::CellSizeQuery,
     startup_colors: pending_escape::StartupColors,
     discarded_sequence: Option<DiscardedSequence>,
 }
@@ -349,6 +356,8 @@ impl Default for Parser {
             replayed_color_prefix: false,
             #[cfg(feature = "event-stream")]
             color_queries: pending_escape::ColorQueries::default(),
+            #[cfg(feature = "event-stream")]
+            cell_query: pending_escape::CellSizeQuery::default(),
             startup_colors: pending_escape::StartupColors::default(),
             discarded_sequence: None,
         }
@@ -413,7 +422,7 @@ impl Parser {
                 if let Some(report) =
                     advance_discarded_cell_report(&mut self.buffer, discarded_sequence, *byte)
                 {
-                    self.internal_events.push_back(report);
+                    self.queue_decoded_event(report);
                 }
                 self.discarded_sequence = match discarded_sequence {
                     DiscardedSequence::PasteStart(matched)
@@ -492,7 +501,7 @@ impl Parser {
             }
             let more = idx + 1 < buffer.len() || more;
 
-            self.interrupt_pending_osc(*byte);
+            self.interrupt_pending_reply(*byte);
 
             // A second Escape starts another input sequence. Emit the first one
             // without consuming the prefix of the next report.
@@ -510,14 +519,7 @@ impl Parser {
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
-                    #[cfg(feature = "event-stream")]
-                    if matches!(ie, InternalEvent::ColorSchemeReporting(_)) {
-                        self.color_queries.finish();
-                    }
-                    if let InternalEvent::OscColor { slot, .. } = &ie {
-                        self.startup_colors.finish(*slot);
-                    }
-                    self.internal_events.push_back(ie);
+                    self.queue_decoded_event(ie);
                     self.buffer.clear();
                 }
                 Ok(None) => {
