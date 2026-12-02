@@ -61,37 +61,9 @@ pub(super) struct StartupColors {
     deadline: Option<Instant>,
     // What the keyboard reader would have emitted before the extra wait.
     held_key: Option<EscapeKey>,
-}
-
-#[cfg(feature = "bracketed-paste")]
-#[derive(Debug)]
-pub(super) enum StartupPaste {
-    Replayed(Range<usize>),
-    ReceivedReply(Range<usize>),
-}
-
-#[cfg(feature = "bracketed-paste")]
-impl StartupPaste {
-    /// Locate a frame that began in the replayed bytes, or a second frame
-    /// immediately after the first. Keep the search bounded in large pastes.
-    fn candidate<'a>(&self, input: &'a [u8]) -> Option<(usize, &'a [u8])> {
-        const MAX_REPLY_BYTES: usize = 1024;
-        let content = input
-            .strip_suffix(b"\x07")
-            .or_else(|| input.strip_suffix(b"\x1b\\"))?;
-        let oldest = input.len().saturating_sub(MAX_REPLY_BYTES);
-        let (first, start) = match self {
-            Self::Replayed(replayed) => {
-                let from = oldest.max(replayed.start);
-                let prefix = content.get(from..replayed.end.min(content.len()))?;
-                let start = from + prefix.iter().rposition(|&byte| byte == b'\x1b')?;
-                (start, start)
-            }
-            Self::ReceivedReply(frame) if frame.end >= oldest => (frame.start, frame.end),
-            Self::ReceivedReply(_) => return None,
-        };
-        Some((first, content.get(start..)?))
-    }
+    /// Offsets at which this probe's reply may have started in the open paste.
+    #[cfg(feature = "bracketed-paste")]
+    paste_reply_starts: Range<usize>,
 }
 
 impl StartupColors {
@@ -99,7 +71,7 @@ impl StartupColors {
         Self {
             pending,
             deadline: Some(Instant::now() + timeout.min(OSC_REPLY_TIMEOUT)),
-            held_key: None,
+            ..Self::default()
         }
     }
 
@@ -119,8 +91,20 @@ impl StartupColors {
     }
 
     #[cfg(feature = "bracketed-paste")]
-    fn pending_rgb_slot(&self, reply: &[u8]) -> Option<u8> {
-        let (header, payload) = reply.split_at_checked(5)?;
+    fn take_paste_reply(&mut self, input: &[u8]) -> Option<Range<usize>> {
+        const MAX_REPLY_BYTES: usize = 1024;
+        let content = input
+            .strip_suffix(b"\x07")
+            .or_else(|| input.strip_suffix(b"\x1b\\"))?;
+        // A frame can cross the handoff only at its first terminator. Search
+        // the replayed bytes, excluding either byte of a possible split ST.
+        let starts = std::mem::take(&mut self.paste_reply_starts);
+        let from = starts
+            .start
+            .max(input.len().saturating_sub(MAX_REPLY_BYTES));
+        let prefix = content.get(from..starts.end.min(content.len()))?;
+        let start = from + prefix.iter().rposition(|&byte| byte == b'\x1b')?;
+        let (header, payload) = content[start..].split_at_checked(5)?;
         let slot = match header {
             b"\x1b]10;" => 10,
             b"\x1b]11;" => 11,
@@ -128,7 +112,12 @@ impl StartupColors {
         };
         self.prefix_deadline(header)?;
         crate::style::Color::from_osc_rgb(std::str::from_utf8(payload).ok()?)?;
-        Some(slot)
+        self.finish(slot);
+        // A pair of terminal replies may arrive back to back.
+        if self.pending.foreground || self.pending.background {
+            self.paste_reply_starts = input.len()..input.len() + 1;
+        }
+        Some(start..input.len())
     }
 }
 
@@ -137,40 +126,35 @@ impl Parser {
         self.replayed_color_prefix = false;
         self.advance(buffer, true);
         #[cfg(feature = "bracketed-paste")]
-        if !buffer.is_empty()
-            && self.buffer.starts_with(super::BRACKETED_PASTE_START)
-            && self.startup_colors.prefix_deadline(b"\x1b").is_some()
-            && !matches!(self.startup_paste, Some(StartupPaste::ReceivedReply(_)))
+        if self.buffer.starts_with(super::BRACKETED_PASTE_START)
+            && (self.startup_colors.pending.foreground || self.startup_colors.pending.background)
         {
             let end = self.buffer.len();
-            self.startup_paste = Some(StartupPaste::Replayed(
-                end.saturating_sub(buffer.len())..end,
-            ));
+            self.startup_colors.paste_reply_starts = end.saturating_sub(buffer.len())..end;
         }
         self.arm_escape_timeout();
     }
 
     #[cfg(feature = "bracketed-paste")]
-    pub(super) fn update_startup_paste(&mut self) {
-        let Some(paste) = &self.startup_paste else {
-            return;
-        };
+    pub(super) fn discard_startup_paste(&mut self) {
+        self.startup_colors.paste_reply_starts = 0..0;
+        self.paste_replies.clear();
+    }
 
+    #[cfg(feature = "bracketed-paste")]
+    pub(super) fn update_startup_paste(&mut self) {
+        if self.startup_colors.paste_reply_starts.is_empty() && self.paste_replies.is_empty() {
+            return;
+        }
         // Frame the paste before deleting any bytes. Joining its two halves
         // could otherwise create an end delimiter in the middle of user text.
         if self.buffer.ends_with(super::BRACKETED_PASTE_END) {
-            if let Some(StartupPaste::ReceivedReply(range)) = self.startup_paste.take() {
+            self.startup_colors.paste_reply_starts = 0..0;
+            for range in self.paste_replies.drain(..).rev() {
                 self.buffer.drain(range);
             }
-            return;
-        }
-
-        let Some((start, reply)) = paste.candidate(&self.buffer) else {
-            return;
-        };
-        if let Some(slot) = self.startup_colors.pending_rgb_slot(reply) {
-            self.startup_colors.finish(slot);
-            self.startup_paste = Some(StartupPaste::ReceivedReply(start..self.buffer.len()));
+        } else if let Some(range) = self.startup_colors.take_paste_reply(&self.buffer) {
+            self.paste_replies.push(range);
         }
     }
 

@@ -152,6 +152,31 @@ fn replay_does_not_claim_a_prefix_buffered_before_the_probe() {
 }
 
 #[test]
+fn a_second_probe_cannot_claim_the_first_probes_prefix() {
+    let mut parser = replay(b"\x1b[200~\x1b]11;rgb:", BACKGROUND);
+    parser.startup_colors = StartupColors::new(BACKGROUND, OSC_REPLY_TIMEOUT);
+    parser.buffer_startup_input(b"a/b/c\x07");
+    parser.buffer_external_input(b"\x1b[201~");
+    assert!(parser.startup_colors.pending.background);
+    assert_eq!(parser.collect::<Vec<_>>(), [paste("\x1b]11;rgb:a/b/c\x07")]);
+}
+
+#[test]
+fn a_second_probe_preserves_already_consumed_replies() {
+    let mut parser = replay(b"\x1b[200~left\x1b]10;rgb:", BOTH);
+    parser.buffer_external_input(b"a/b/c\x07");
+    parser.startup_colors = StartupColors::new(BACKGROUND, OSC_REPLY_TIMEOUT);
+    parser.buffer_startup_input(b"\x1b]11;rgb:d/e/f\x07middle\x1b]11;rgb:");
+    assert!(parser.startup_colors.pending.background);
+    parser.buffer_external_input(b"1/2/3\x07right\x1b[201~");
+    assert!(!parser.startup_colors.pending.background);
+    assert_eq!(
+        parser.collect::<Vec<_>>(),
+        [paste("left\x1b]11;rgb:d/e/f\x07middleright")]
+    );
+}
+
+#[test]
 fn removing_a_reply_never_creates_an_early_paste_delimiter() {
     let mut parser = replay(b"\x1b[200~\x1b[20\x1b]11;rgb:", BOTH);
     parser.buffer_external_input(b"a/b/c\x071~\r\x1b[201~\x1b[200~\x1b]10;rgb:a/b/c\x07\x1b[201~");
