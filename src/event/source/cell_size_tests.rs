@@ -272,7 +272,7 @@ mod queries {
 
     #[test]
     fn late_typing_that_does_not_form_a_cell_report_releases_the_original_key() {
-        for suffix in ["a", "[A", "[6;5~", "[6;20R"] {
+        for suffix in ["a", "[A", "[6;5~", "[6;20R", "]10;hello", "]52;abc"] {
             let mut parser = after_escape();
             parser.buffer_external_input(suffix.as_bytes());
             assert_eq!(
@@ -283,6 +283,37 @@ mod queries {
                 parser.collect::<Vec<_>>(),
                 suffix.chars().map(key).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn overlapping_color_and_cell_queries_can_each_claim_their_prefix() {
+        let (mut source, _writer) = source_with_input();
+        source.expect_startup_color_replies(
+            crate::event::PendingColorReplies {
+                foreground: false,
+                background: true,
+            },
+            Duration::from_secs(1),
+        );
+        assert!(source.prepare_cell_size_query());
+        let parser = &mut source.parser;
+        for tail in [b"]11;rgb:a/b/c\x07".as_slice(), b"[6;20;10t"] {
+            parser.buffer_external_input(b"\x1b");
+            parser.pending_escape_deadline = Some(Instant::now());
+            assert_eq!(parser.finish_pending_escape(), None);
+            parser.buffer_external_input(tail);
+            if tail[0] == b']' {
+                assert!(matches!(
+                    parser.next(),
+                    Some(InternalEvent::OscColor { slot: 11, .. })
+                ));
+            } else {
+                assert_eq!(
+                    parser.next(),
+                    Some(InternalEvent::Event(Event::CellSize(10, 20)))
+                );
+            }
         }
     }
 

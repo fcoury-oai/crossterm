@@ -22,6 +22,10 @@ fn is_color_prefix(input: &[u8]) -> bool {
 #[derive(Debug, Clone, Copy)]
 enum EscapeKey {
     Escape,
+    #[cfg(feature = "event-stream")]
+    CellEscape {
+        also_color: bool,
+    },
     AltBracket,
 }
 
@@ -70,9 +74,14 @@ impl CellSizeQuery {
     }
 
     fn prefix_deadline(&self, input: &[u8]) -> Option<Instant> {
-        let matches = b"\x1b[6;".starts_with(input) || input.starts_with(b"\x1b[6;");
-        self.escape_deadline
-            .filter(|end| matches && *end > Instant::now())
+        let deadline = if input.starts_with(b"\x1b[6;") {
+            self.deadline
+        } else if b"\x1b[6;".starts_with(input) {
+            self.escape_deadline
+        } else {
+            None
+        };
+        deadline.filter(|end| *end > Instant::now())
     }
 }
 
@@ -167,13 +176,18 @@ impl Parser {
         self.pending_escape_deadline = Some(Instant::now() + delay);
     }
 
-    /// Return the latest deadline for a startup or live query that could match this prefix.
-    fn reply_deadline(&self) -> Option<Instant> {
+    fn color_reply_deadline(&self) -> Option<Instant> {
         let deadline = self.startup_colors.prefix_deadline(&self.buffer);
         #[cfg(feature = "event-stream")]
-        let deadline = deadline
-            .max(self.color_queries.prefix_deadline(&self.buffer))
-            .max(self.cell_query.prefix_deadline(&self.buffer));
+        let deadline = deadline.max(self.color_queries.prefix_deadline(&self.buffer));
+        deadline
+    }
+
+    /// Return the latest deadline for an outstanding query matching this prefix.
+    fn reply_deadline(&self) -> Option<Instant> {
+        let deadline = self.color_reply_deadline();
+        #[cfg(feature = "event-stream")]
+        let deadline = deadline.max(self.cell_query.prefix_deadline(&self.buffer));
         deadline
     }
 
@@ -209,9 +223,6 @@ impl Parser {
 
     #[cfg(feature = "event-stream")]
     fn continue_cell_prefix(&mut self, byte: u8) -> bool {
-        if self.cell_query.prefix_deadline(&self.buffer).is_none() {
-            return false;
-        }
         match (self.buffer.as_slice(), byte) {
             (b"\x1b", b'[') | (b"\x1b[", b'6') | (b"\x1b[6", b';') => true,
             ([0x1b, b'[', b'6', b';', ..], b'0'..=b'9') => self.buffer.len() < 64,
@@ -227,12 +238,18 @@ impl Parser {
 
     pub(super) fn interrupt_pending_reply(&mut self, byte: u8) {
         if self.startup_colors.held_key.is_some() {
+            // Remember which queries extended the key. A queued continuation
+            // wins even if the reader wakes after the deadline.
             #[cfg(feature = "event-stream")]
-            if self.continue_cell_prefix(byte) {
-                return;
+            if let Some(EscapeKey::CellEscape { also_color }) = self.startup_colors.held_key {
+                if self.continue_cell_prefix(byte) {
+                    return;
+                }
+                if !also_color {
+                    self.resolve_pending_escape();
+                    return;
+                }
             }
-            // After a keyboard timeout only an OSC selector can continue the
-            // prefix. This includes duplicate replies and other OSC commands.
             match (self.buffer.as_slice(), byte) {
                 (b"\x1b", b']') | ([0x1b, b']', ..], b'0'..=b'9') => {}
                 ([0x1b, b']', _, ..], b';') => self.startup_colors.held_key = None,
@@ -280,6 +297,14 @@ impl Parser {
     fn pending_key(&self) -> EscapeKey {
         match self.startup_colors.held_key {
             Some(key) => key,
+            #[cfg(feature = "event-stream")]
+            None if self.buffer == b"\x1b"
+                && self.cell_query.prefix_deadline(&self.buffer).is_some() =>
+            {
+                EscapeKey::CellEscape {
+                    also_color: self.color_reply_deadline().is_some(),
+                }
+            }
             None if self.buffer == b"\x1b" => EscapeKey::Escape,
             None => {
                 debug_assert!(self.buffer.starts_with(b"\x1b]"));
@@ -298,6 +323,8 @@ impl Parser {
         }
         let (key, consumed) = match key {
             EscapeKey::Escape => (KeyCode::Esc.into(), 1),
+            #[cfg(feature = "event-stream")]
+            EscapeKey::CellEscape { .. } => (KeyCode::Esc.into(), 1),
             EscapeKey::AltBracket => (KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT), 2),
         };
         self.internal_events
@@ -333,6 +360,25 @@ mod tests {
     use crate::event::{source::EventSource, sys::unix::parse::parse_event};
 
     use super::*;
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn queued_cell_selector_wins_before_an_idle_expiry_check() {
+        let mut parser = Parser::default();
+        assert!(parser.expect_cell_size_reply());
+        parser.buffer_external_input(b"\x1b");
+        parser.pending_escape_deadline = Some(Instant::now());
+        assert_eq!(parser.finish_pending_escape(), None);
+        parser.cell_query.escape_deadline = Some(Instant::now());
+        parser.buffer_external_input(b"[6;20");
+        parser.pending_escape_deadline = Some(Instant::now());
+        assert_eq!(parser.finish_pending_escape(), None);
+        parser.buffer_external_input(b";10t");
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::CellSize(10, 20)))
+        );
+    }
 
     fn key(c: char, modifiers: KeyModifiers) -> InternalEvent {
         InternalEvent::Event(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)))
