@@ -322,6 +322,11 @@ pub struct PendingColorReplies {
 /// reply budget, capped at two seconds. Incoming keys do not renew it. Matching
 /// replies retire their slots immediately.
 ///
+/// When the probe hands off an open bracketed paste, the reader checks for a
+/// color reply that started in the replayed bytes and finishes within the
+/// remaining budget. It removes a valid RGB or RGBA reply for an outstanding
+/// slot from the paste and retires that slot.
+///
 /// While a reply is outstanding, an ambiguous Escape or Alt+] may wait until the
 /// budget expires. Once the reader observes the normal keyboard timeout, it delivers
 /// the key as soon as the next bytes rule out an OSC reply. A numeric selector

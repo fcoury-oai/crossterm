@@ -320,6 +320,8 @@ struct Parser {
     #[cfg(feature = "event-stream")]
     color_queries: pending_escape::ColorQueries,
     startup_colors: pending_escape::StartupColors,
+    #[cfg(feature = "bracketed-paste")]
+    startup_paste: Option<pending_escape::StartupPaste>,
     discarded_sequence: Option<DiscardedSequence>,
 }
 
@@ -348,6 +350,8 @@ impl Default for Parser {
             #[cfg(feature = "event-stream")]
             color_queries: pending_escape::ColorQueries::default(),
             startup_colors: pending_escape::StartupColors::default(),
+            #[cfg(feature = "bracketed-paste")]
+            startup_paste: None,
             discarded_sequence: None,
         }
     }
@@ -355,6 +359,8 @@ impl Default for Parser {
 
 impl Parser {
     fn discard_buffered_input(&mut self) -> InputDiscardStatus {
+        #[cfg(feature = "bracketed-paste")]
+        self.startup_paste.take();
         if self.discarded_sequence.is_none() {
             if self.buffer.starts_with(BRACKETED_PASTE_START) {
                 let matched = (1..BRACKETED_PASTE_END.len())
@@ -501,6 +507,8 @@ impl Parser {
                 self.buffer.clear();
             }
             self.buffer.push(*byte);
+            #[cfg(feature = "bracketed-paste")]
+            self.update_startup_paste();
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
